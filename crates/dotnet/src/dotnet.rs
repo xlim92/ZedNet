@@ -52,21 +52,42 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-/// Finds the solution file at the root of the first visible worktree that has one.
+/// How many folders below a worktree root a solution file may be, e.g. `src/App.sln` when
+/// the repository root is opened.
+const SOLUTION_SEARCH_DEPTH: usize = 3;
+
+/// Finds the solution file closest to the root of the first visible worktree that has one.
+/// Hidden and git-ignored folders are skipped; a submodule's solution is only used when
+/// the repository has none of its own.
 pub fn find_solution(project: &Project, cx: &App) -> Option<Solution> {
     project.visible_worktrees(cx).find_map(|worktree| {
         let worktree = worktree.read(cx);
-        let entry = worktree
-            .child_entries(RelPath::empty())
-            .filter(|entry| {
-                entry.is_file() && matches!(entry.path.extension(), Some("sln" | "slnx"))
-            })
+        let mut directories = vec![RelPath::empty_arc()];
+        for _ in 0..=SOLUTION_SEARCH_DEPTH {
+            let mut solutions = Vec::new();
+            let mut subdirectories = Vec::new();
+            for directory in &directories {
+                for entry in worktree.child_entries(directory) {
+                    if entry.is_file() && matches!(entry.path.extension(), Some("sln" | "slnx")) {
+                        solutions.push(entry);
+                    } else if entry.is_dir() && !entry.is_ignored && !entry.is_hidden {
+                        subdirectories.push(entry.path.clone());
+                    }
+                }
+            }
             // Repositories that migrated to `.slnx` often keep the `.sln` for older tooling.
-            .min_by_key(|entry| entry.path.extension() != Some("slnx"))?;
-        Some(Solution {
-            directory: worktree.abs_path(),
-            file_name: entry.path.as_unix_str().to_string(),
-        })
+            if let Some(entry) = solutions
+                .into_iter()
+                .min_by_key(|entry| (entry.path.extension() != Some("slnx"), entry.path.clone()))
+            {
+                return Some(Solution {
+                    directory: worktree.absolutize(entry.path.parent()?).into(),
+                    file_name: entry.path.file_name()?.to_string(),
+                });
+            }
+            directories = subdirectories;
+        }
+        None
     })
 }
 
@@ -78,7 +99,7 @@ fn run_on_solution(
     cx: &mut Context<Workspace>,
 ) {
     let Some(solution) = find_solution(workspace.project().read(cx), cx) else {
-        workspace.show_error("No .sln or .slnx file found at the project root", cx);
+        workspace.show_error("No .sln or .slnx file found in the project", cx);
         return;
     };
     schedule_dotnet_task(
@@ -158,10 +179,11 @@ mod tests {
     use project::task_store::TaskStore;
     use serde_json::json;
     use settings::SettingsStore;
+    use std::path::PathBuf;
     use util::path;
     use workspace::{AppState, MultiWorkspace};
 
-    async fn find_solution_in(tree: serde_json::Value, cx: &mut TestAppContext) -> Option<String> {
+    async fn find_solution_in(tree: serde_json::Value, cx: &mut TestAppContext) -> Option<PathBuf> {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -171,20 +193,45 @@ mod tests {
         let project = Project::test(fs, [path!("/repo").as_ref()], cx).await;
         cx.run_until_parked();
         project.read_with(cx, |project, cx| {
-            find_solution(project, cx).map(|solution| solution.file_name)
+            find_solution(project, cx).map(|solution| solution.directory.join(solution.file_name))
         })
     }
 
     #[gpui::test]
     async fn test_find_solution_prefers_slnx(cx: &mut TestAppContext) {
         let solution = find_solution_in(json!({ "App.sln": "", "App.slnx": "" }), cx).await;
-        assert_eq!(solution.as_deref(), Some("App.slnx"));
+        assert_eq!(solution, Some(PathBuf::from(path!("/repo/App.slnx"))));
     }
 
     #[gpui::test]
-    async fn test_find_solution_only_at_root(cx: &mut TestAppContext) {
+    async fn test_find_solution_in_nested_folder(cx: &mut TestAppContext) {
         let solution = find_solution_in(json!({ "src": { "Nested.sln": "" } }), cx).await;
-        assert_eq!(solution, None);
+        assert_eq!(solution, Some(PathBuf::from(path!("/repo/src/Nested.sln"))));
+    }
+
+    #[gpui::test]
+    async fn test_find_solution_closest_to_root(cx: &mut TestAppContext) {
+        let solution = find_solution_in(
+            json!({
+                "src": {
+                    "App.sln": "",
+                    "submodules": { "core": { "Core.sln": "" } },
+                },
+            }),
+            cx,
+        )
+        .await;
+        assert_eq!(solution, Some(PathBuf::from(path!("/repo/src/App.sln"))));
+
+        let solution = find_solution_in(
+            json!({ "a": { "b": { "c": { "d": { "Deep.sln": "" } } } } }),
+            cx,
+        )
+        .await;
+        assert_eq!(
+            solution, None,
+            "solutions deeper than the search depth are ignored"
+        );
     }
 
     #[gpui::test]

@@ -858,11 +858,11 @@ pub mod dotnet {
     actions!(
         dotnet,
         [
-            /// Builds the .NET solution found at the project root.
+            /// Builds the .NET solution found in the project.
             BuildSolution,
-            /// Rebuilds the .NET solution found at the project root from scratch.
+            /// Rebuilds the .NET solution found in the project from scratch.
             RebuildSolution,
-            /// Cleans the build output of the .NET solution found at the project root.
+            /// Cleans the build output of the .NET solution found in the project.
             CleanSolution,
         ]
     );

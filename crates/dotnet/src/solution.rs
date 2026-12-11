@@ -404,7 +404,7 @@ pub fn parse_project(path: &Path, text: &str) -> Result<ProjectFile> {
     })
 }
 
-/// One store per `Project`: finds the solution at the root (via `dotnet::find_solution`),
+/// One store per `Project`: finds the solution closest to the root (via `dotnet::find_solution`),
 /// parses it and all of its projects, and reloads them when these files change.
 pub struct SolutionStore {
     project: WeakEntity<Project>,

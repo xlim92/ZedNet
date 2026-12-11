@@ -1770,7 +1770,7 @@ impl Render for NuGetPanel {
                 if self.solution.is_none() {
                     return this.child(
                         v_flex().size_full().items_center().justify_center().child(
-                            Label::new("No .sln or .slnx file found at the project root")
+                            Label::new("No .sln or .slnx file found in the project")
                                 .color(Color::Muted),
                         ),
                     );

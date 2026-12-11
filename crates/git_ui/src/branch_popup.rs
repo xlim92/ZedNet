@@ -22,7 +22,7 @@ use gpui::{
 use menu::{Cancel, Confirm};
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
 use project::{
-    git_store::{Repository, RepositoryEvent},
+    git_store::{GitStore, Repository, RepositoryEvent, RepositoryId},
     project_settings::ProjectSettings,
 };
 use serde::{Deserialize, Serialize};
@@ -231,6 +231,7 @@ fn toggle_auto_fetch_all(workspace: &WeakEntity<Workspace>, cx: &mut App) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Section {
+    Repositories,
     Recent,
     Local,
     Remote,
@@ -239,6 +240,7 @@ enum Section {
 impl Section {
     fn label(self) -> &'static str {
         match self {
+            Self::Repositories => "Repositories",
             Self::Recent => "Recent",
             Self::Local => "Local",
             Self::Remote => "Remote",
@@ -250,10 +252,20 @@ impl Section {
     }
 }
 
+/// A repository of the project: the opened one or one of its submodules.
+#[derive(Clone, Debug, PartialEq)]
+struct RepositoryRow {
+    id: RepositoryId,
+    name: SharedString,
+    branch: Option<SharedString>,
+    is_current: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum PopupEntry {
     Action(PopupAction),
     Header(Section),
+    Repository(RepositoryRow),
     Folder {
         key: SharedString,
         label: SharedString,
@@ -278,6 +290,7 @@ impl PopupEntry {
 
 /// What the popup lists, independent of the UI so the grouping can be tested.
 struct BranchListing<'a> {
+    repositories: &'a [RepositoryRow],
     branches: &'a [Branch],
     recent: &'a [SharedString],
     favorites: &'a FavoriteBranches,
@@ -285,13 +298,24 @@ struct BranchListing<'a> {
 }
 
 impl BranchListing<'_> {
-    /// Entries without a search query: actions, then Recent, Local and Remote groups with
-    /// favorites first and the rest nested by their `/`-separated prefixes.
+    /// Entries without a search query: actions, the repositories when there are several, then
+    /// Recent, Local and Remote groups with favorites first and the rest nested by their
+    /// `/`-separated prefixes.
     fn entries(&self) -> Vec<PopupEntry> {
         let mut entries = PopupAction::ALL
             .iter()
             .map(|action| PopupEntry::Action(*action))
             .collect::<Vec<_>>();
+
+        if self.repositories.len() > 1 {
+            entries.push(PopupEntry::Header(Section::Repositories));
+            entries.extend(
+                self.repositories
+                    .iter()
+                    .cloned()
+                    .map(PopupEntry::Repository),
+            );
+        }
 
         let recent = self
             .recent
@@ -400,7 +424,6 @@ pub struct BranchPopup {
     /// Whether a resize handle is being dragged; the new size is saved once it is released.
     is_resizing: bool,
     _subscriptions: Vec<Subscription>,
-    _load_recent_branches: Task<()>,
 }
 
 /// The popup's width and its list's max height, in rems, remembered across the app.
@@ -461,22 +484,13 @@ impl BranchPopup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (branches, favorites) = repository
-            .as_ref()
-            .map(|repo| {
-                let repo = repo.read(cx);
-                (repo.branch_list.to_vec(), FavoriteBranches::load(repo, cx))
-            })
-            .unwrap_or_default();
-        let recent_branches = repository
-            .as_ref()
-            .map(|repo| repo.update(cx, |repo, _| repo.recent_branches(RECENT_BRANCH_LIMIT * 2)));
         let delegate = BranchPopupDelegate {
             workspace,
-            repo: repository.clone(),
-            branches,
+            git_store: WeakEntity::new_invalid(),
+            repo: None,
+            branches: Vec::new(),
             recent: Vec::new(),
-            favorites,
+            favorites: FavoriteBranches::default(),
             toggled_folders: HashSet::default(),
             entries: Vec::new(),
             selected_index: 0,
@@ -484,6 +498,8 @@ impl BranchPopup {
             picker: WeakEntity::new_invalid(),
             focus_handle: cx.focus_handle(),
             fetch_task: None,
+            _repo_subscription: None,
+            _load_recent_branches: Task::ready(()),
         };
         let default_size = PopupSize {
             width: width.0,
@@ -506,48 +522,17 @@ impl BranchPopup {
             picker.delegate.picker = cx.weak_entity();
             picker.delegate.focus_handle = picker_focus_handle;
             picker.set_size(rems(size.width), rems(size.list_height), cx);
+            picker.delegate.set_repository(repository, window, cx);
+            picker.refresh(window, cx);
         });
 
-        let mut subscriptions = vec![
+        let subscriptions = vec![
             cx.subscribe(&picker, |_, _, _: &DismissEvent, cx| cx.emit(DismissEvent)),
             // The Auto Fetch All toggle shows the setting it changes.
             cx.observe_global::<SettingsStore>(|this, cx| {
                 this.picker.update(cx, |_, cx| cx.notify());
             }),
         ];
-        if let Some(repo) = &repository {
-            subscriptions.push(
-                cx.subscribe_in(repo, window, |this, repo, event, window, cx| {
-                    if matches!(event, RepositoryEvent::BranchListChanged) {
-                        let branches = repo.read(cx).branch_list.to_vec();
-                        this.picker.update(cx, |picker, cx| {
-                            picker.delegate.branches = branches;
-                            picker.refresh(window, cx);
-                        });
-                    }
-                }),
-            );
-        }
-
-        let load_recent_branches = cx.spawn_in(window, async move |this, cx| {
-            let Some(recent_branches) = recent_branches else {
-                return;
-            };
-            let Some(recent) = recent_branches
-                .await
-                .ok()
-                .and_then(|recent| recent.log_err())
-            else {
-                return;
-            };
-            this.update_in(cx, |this, window, cx| {
-                this.picker.update(cx, |picker, cx| {
-                    picker.delegate.recent = recent;
-                    picker.refresh(window, cx);
-                });
-            })
-            .log_err();
-        });
 
         Self {
             picker,
@@ -556,7 +541,6 @@ impl BranchPopup {
             resize_start: None,
             is_resizing: false,
             _subscriptions: subscriptions,
-            _load_recent_branches: load_recent_branches,
         }
     }
 
@@ -690,6 +674,8 @@ impl Render for BranchPopup {
 
 pub struct BranchPopupDelegate {
     workspace: WeakEntity<Workspace>,
+    /// Lists the project's repositories; the workspace may be mid-update when the popup opens.
+    git_store: WeakEntity<GitStore>,
     repo: Option<Entity<Repository>>,
     branches: Vec<Branch>,
     recent: Vec<SharedString>,
@@ -703,9 +689,117 @@ pub struct BranchPopupDelegate {
     focus_handle: FocusHandle,
     /// A running `git fetch --all`; the popup stays open to show the updated branches.
     fetch_task: Option<Task<()>>,
+    _repo_subscription: Option<Subscription>,
+    _load_recent_branches: Task<()>,
 }
 
 impl BranchPopupDelegate {
+    /// Shows `repo`'s branches, keeping them up to date while the popup is open.
+    fn set_repository(
+        &mut self,
+        repo: Option<Entity<Repository>>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let (branches, favorites) = repo
+            .as_ref()
+            .map(|repo| {
+                let repo = repo.read(cx);
+                (repo.branch_list.to_vec(), FavoriteBranches::load(repo, cx))
+            })
+            .unwrap_or_default();
+        if let Some(git_store) = repo.as_ref().and_then(|repo| repo.read(cx).git_store()) {
+            self.git_store = git_store.downgrade();
+        }
+        self.branches = branches;
+        self.favorites = favorites;
+        self.recent = Vec::new();
+        self.toggled_folders.clear();
+        self.selected_index = 0;
+        self.fetch_task = None;
+        self._repo_subscription = repo.as_ref().map(|repo| {
+            cx.subscribe_in(repo, window, |picker, repo, event, window, cx| {
+                if matches!(event, RepositoryEvent::BranchListChanged) {
+                    picker.delegate.branches = repo.read(cx).branch_list.to_vec();
+                    picker.refresh(window, cx);
+                }
+            })
+        });
+        let recent_branches = repo
+            .as_ref()
+            .map(|repo| repo.update(cx, |repo, _| repo.recent_branches(RECENT_BRANCH_LIMIT * 2)));
+        self._load_recent_branches = cx.spawn_in(window, async move |picker, cx| {
+            let Some(recent_branches) = recent_branches else {
+                return;
+            };
+            let Some(recent) = recent_branches
+                .await
+                .ok()
+                .and_then(|recent| recent.log_err())
+            else {
+                return;
+            };
+            picker
+                .update_in(cx, |picker, window, cx| {
+                    picker.delegate.recent = recent;
+                    picker.refresh(window, cx);
+                })
+                .log_err();
+        });
+        self.repo = repo;
+    }
+
+    /// Makes the repository active, so the actions and the title bar work with it too.
+    fn switch_repository(
+        &mut self,
+        id: RepositoryId,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let Some(repo) = self
+            .git_store
+            .upgrade()
+            .and_then(|git_store| git_store.read(cx).repositories().get(&id).cloned())
+        else {
+            return;
+        };
+        repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        self.set_repository(Some(repo), window, cx);
+        cx.defer_in(window, |picker, window, cx| picker.refresh(window, cx));
+    }
+
+    /// The project's repositories, a submodule being a repository of its own, by path.
+    fn repository_rows(&self, cx: &App) -> Vec<RepositoryRow> {
+        let Some(git_store) = self.git_store.upgrade() else {
+            return Vec::new();
+        };
+        let current = self.repo.as_ref().map(|repo| repo.read(cx).id);
+        let mut repositories = git_store
+            .read(cx)
+            .repositories()
+            .values()
+            .map(|repo| repo.read(cx))
+            .collect::<Vec<_>>();
+        repositories.sort_by(|a, b| a.work_directory_abs_path.cmp(&b.work_directory_abs_path));
+        repositories
+            .into_iter()
+            .map(|repo| RepositoryRow {
+                id: repo.id,
+                name: repo
+                    .work_directory_abs_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| repo.work_directory_abs_path.display().to_string())
+                    .into(),
+                branch: repo
+                    .branch
+                    .as_ref()
+                    .map(|branch| branch.name().to_string().into()),
+                is_current: Some(repo.id) == current,
+            })
+            .collect()
+    }
+
     fn current_branch_name(&self, cx: &App) -> Option<SharedString> {
         let repo = self.repo.as_ref()?.read(cx);
         repo.branch.as_ref().map(|branch| branch.ref_name.clone())
@@ -905,8 +999,10 @@ impl PickerDelegate for BranchPopupDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
         let query = query.trim().to_string();
+        let repositories = self.repository_rows(cx);
         if query.is_empty() {
             self.entries = BranchListing {
+                repositories: &repositories,
                 branches: &self.branches,
                 recent: &self.recent,
                 favorites: &self.favorites,
@@ -951,6 +1047,17 @@ impl PickerDelegate for BranchPopupDelegate {
             .await;
 
             let mut entries = Vec::new();
+            if repositories.len() > 1 {
+                let query = query.to_lowercase();
+                let matching = repositories
+                    .into_iter()
+                    .filter(|repo| repo.name.to_lowercase().contains(&query))
+                    .collect::<Vec<_>>();
+                if !matching.is_empty() {
+                    entries.push(PopupEntry::Header(Section::Repositories));
+                    entries.extend(matching.into_iter().map(PopupEntry::Repository));
+                }
+            }
             for section in [Section::Local, Section::Remote] {
                 let mut section_matches = matches
                     .iter()
@@ -1001,6 +1108,7 @@ impl PickerDelegate for BranchPopupDelegate {
         match entry {
             PopupEntry::Action(action) => self.run_action(action, window, cx),
             PopupEntry::Header(_) => {}
+            PopupEntry::Repository(repo) => self.switch_repository(repo.id, window, cx),
             PopupEntry::Folder { key, .. } => self.toggle_folder(&key, window, cx),
             PopupEntry::Branch { branch, .. } => {
                 if secondary {
@@ -1020,6 +1128,7 @@ impl PickerDelegate for BranchPopupDelegate {
     ) -> Option<String> {
         match self.entries.get(self.selected_index).cloned() {
             Some(PopupEntry::Branch { .. }) => self.branch_menu_handle.show(window, cx),
+            Some(PopupEntry::Repository(repo)) => self.switch_repository(repo.id, window, cx),
             Some(PopupEntry::Folder {
                 key,
                 collapsed: true,
@@ -1068,6 +1177,31 @@ impl PickerDelegate for BranchPopupDelegate {
                         .border_color(cx.theme().colors().border_variant)
                 })
                 .child(ListSubHeader::new(section.label()).inset(true))
+                .into_any_element(),
+            PopupEntry::Repository(repo) => ListItem::new(("branch-popup-repository", ix))
+                .inset(true)
+                .spacing(ListItemSpacing::Sparse)
+                .toggle_state(selected)
+                .start_slot(
+                    Icon::new(IconName::FileGit)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .child(Label::new(repo.name.clone()))
+                        .when_some(repo.branch.clone(), |this, branch| {
+                            this.child(Label::new(branch).color(Color::Muted).truncate())
+                        }),
+                )
+                .end_slot::<AnyElement>(repo.is_current.then(|| {
+                    Icon::new(IconName::Check)
+                        .size(IconSize::Small)
+                        .color(Color::Accent)
+                        .into_any_element()
+                }))
                 .into_any_element(),
             PopupEntry::Action(action) => {
                 let end_slot = match action {
@@ -2179,6 +2313,11 @@ mod tests {
             .filter_map(|entry| match entry {
                 PopupEntry::Action(_) => None,
                 PopupEntry::Header(section) => Some(format!("# {}", section.label())),
+                PopupEntry::Repository(repo) => Some(format!(
+                    "repo {}{}",
+                    repo.name,
+                    if repo.is_current { " (current)" } else { "" }
+                )),
                 PopupEntry::Folder {
                     label,
                     depth,
@@ -2205,6 +2344,54 @@ mod tests {
     }
 
     #[test]
+    fn test_repositories_are_listed_when_there_are_several() {
+        let branches = [branch("refs/heads/main", true)];
+        let favorites = FavoriteBranches::default();
+        let toggled_folders = HashSet::default();
+        let repositories = [
+            RepositoryRow {
+                id: RepositoryId(1),
+                name: "interserviceapi".into(),
+                branch: Some("main".into()),
+                is_current: true,
+            },
+            RepositoryRow {
+                id: RepositoryId(2),
+                name: "core".into(),
+                branch: Some("feature".into()),
+                is_current: false,
+            },
+        ];
+        let several = BranchListing {
+            repositories: &repositories,
+            branches: &branches,
+            recent: &[],
+            favorites: &favorites,
+            toggled_folders: &toggled_folders,
+        };
+        assert_eq!(
+            describe(&several.entries())[..3],
+            [
+                "# Repositories",
+                "repo interserviceapi (current)",
+                "repo core"
+            ]
+        );
+
+        let single = BranchListing {
+            repositories: &repositories[..1],
+            branches: &branches,
+            recent: &[],
+            favorites: &favorites,
+            toggled_folders: &toggled_folders,
+        };
+        assert!(
+            !describe(&single.entries()).contains(&"# Repositories".to_string()),
+            "a single repository needs no section"
+        );
+    }
+
+    #[test]
     fn test_branches_are_grouped_into_recent_local_and_remote_trees() {
         let branches = [
             branch("refs/heads/main", false),
@@ -2219,6 +2406,7 @@ mod tests {
         let favorites = FavoriteBranches::default();
         let toggled_folders = HashSet::default();
         let listing = BranchListing {
+            repositories: &[],
             branches: &branches,
             recent: &recent,
             favorites: &favorites,
@@ -2266,6 +2454,7 @@ mod tests {
         let toggled_folders =
             HashSet::from_iter(["Remote:origin".into(), "Remote:origin/feature".into()]);
         let listing = BranchListing {
+            repositories: &[],
             branches: &branches,
             recent: &[],
             favorites: &favorites,

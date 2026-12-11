@@ -1661,7 +1661,7 @@ impl Render for TestExplorer {
             .map(|this| {
                 if self.entries.is_empty() {
                     let message = if self.store.read(cx).solution().is_none() {
-                        "No .sln or .slnx file found at the project root"
+                        "No .sln or .slnx file found in the project"
                     } else if self.only_failed
                         || !self.filter_editor.read(cx).text(cx).trim().is_empty()
                     {
