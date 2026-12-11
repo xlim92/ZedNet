@@ -5,7 +5,8 @@ use anyhow::{Context as _, Result};
 use editor::{Editor, EditorEvent, MultiBuffer};
 use gpui::{
     AnyElement, AnyEntity, App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    Font, Pixels, Point, Render, SharedString, Subscription, Task, WeakEntity, Window,
+    Font, Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString, Subscription, Task,
+    WeakEntity, Window, point,
 };
 use language::{Buffer, Capability, LanguageRegistry, LocalFile as _};
 use project::{Project, ProjectPath};
@@ -73,6 +74,9 @@ pub struct MarkdownEditorView {
     preview: Entity<MarkdownPreviewView>,
     mode: MarkdownViewMode,
     workspace: WeakEntity<Workspace>,
+    /// The editor scroll row that the preview scrolled the editor to, so that the editor's
+    /// report of that scroll does not scroll the preview back.
+    editor_row_scrolled_by_preview: Option<f64>,
     _editor_subscription: Subscription,
 }
 
@@ -94,13 +98,20 @@ impl MarkdownEditorView {
             cx,
         );
         cx.new(|cx| Self {
-            _editor_subscription: cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
-                cx.emit(MarkdownEditorViewEvent::Editor(event.clone()));
-            }),
+            _editor_subscription: cx.subscribe(
+                &editor,
+                |this: &mut Self, _, event: &EditorEvent, cx| {
+                    if let EditorEvent::ScrollPositionChanged { .. } = event {
+                        this.editor_scrolled(cx);
+                    }
+                    cx.emit(MarkdownEditorViewEvent::Editor(event.clone()));
+                },
+            ),
             editor,
             preview,
             mode,
             workspace,
+            editor_row_scrolled_by_preview: None,
         })
     }
 
@@ -133,12 +144,78 @@ impl MarkdownEditorView {
         }
         let had_focus = self.editor.focus_handle(cx).contains_focused(window, cx)
             || self.preview.focus_handle(cx).contains_focused(window, cx);
+        let previous_mode = self.mode;
         self.mode = mode;
         if had_focus {
             window.focus(&self.focus_handle(cx), cx);
         }
+        if mode == MarkdownViewMode::Split {
+            // Next-frame callbacks run before that frame is drawn, so the halves are laid out
+            // side by side only when the second one runs.
+            cx.on_next_frame(window, move |_, window, cx| {
+                cx.on_next_frame(window, move |this, window, cx| {
+                    if previous_mode == MarkdownViewMode::Preview {
+                        this.scroll_editor_to_preview(window, cx);
+                    } else {
+                        this.scroll_preview_to_editor(cx);
+                    }
+                });
+            });
+        }
         cx.emit(MarkdownEditorViewEvent::ModeChanged);
         cx.notify();
+    }
+
+    fn editor_scrolled(&mut self, cx: &mut Context<Self>) {
+        let row = self
+            .editor
+            .update(cx, |editor, cx| editor.scroll_position(cx).y);
+        if self
+            .editor_row_scrolled_by_preview
+            .take()
+            .is_some_and(|scrolled_row| (scrolled_row - row).abs() < 0.001)
+        {
+            return;
+        }
+        self.scroll_preview_to_editor(cx);
+    }
+
+    /// Scrolls the preview to the same share of its height as the editor in the split mode.
+    fn scroll_preview_to_editor(&mut self, cx: &mut Context<Self>) {
+        if self.mode != MarkdownViewMode::Split {
+            return;
+        }
+        let Some(fraction) = self
+            .editor
+            .update(cx, |editor, cx| editor_scroll_fraction(editor, cx))
+        else {
+            return;
+        };
+        self.preview.update(cx, |preview, cx| {
+            let scroll_handle = preview.scroll_handle();
+            let offset = scroll_handle.offset();
+            let max_offset = scroll_handle.max_offset().y;
+            scroll_handle.set_offset(point(offset.x, -(max_offset * fraction as f32)));
+            cx.notify();
+        });
+    }
+
+    /// Scrolls the editor to the same share of its height as the preview in the split mode.
+    /// Only the user's scrolling of the preview calls this, so the preview never scrolls the
+    /// editor in reply to the editor scrolling it.
+    fn scroll_editor_to_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != MarkdownViewMode::Split {
+            return;
+        }
+        let Some(fraction) = preview_scroll_fraction(self.preview.read(cx).scroll_handle()) else {
+            return;
+        };
+        self.editor_row_scrolled_by_preview = self.editor.update(cx, |editor, cx| {
+            let max_row = max_scroll_row(editor, cx)?;
+            let position = editor.scroll_position(cx);
+            editor.set_scroll_position(point(position.x, max_row * fraction), window, cx);
+            Some(editor.scroll_position(cx).y)
+        });
     }
 
     fn cycle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -250,6 +327,35 @@ impl MarkdownEditorView {
     }
 }
 
+/// The editor scroll row that shows the editor's last line at its bottom.
+fn max_scroll_row(editor: &Editor, cx: &mut App) -> Option<f64> {
+    let visible_lines = editor.visible_line_count()?;
+    let line_count = f64::from(editor.display_snapshot(cx).max_point().row().0) + 1.;
+    Some((line_count - visible_lines).max(0.))
+}
+
+/// How far the editor is scrolled, from 0 at the top to 1 when its last line is at its bottom,
+/// or `None` when its text fits it.
+pub(crate) fn editor_scroll_fraction(editor: &Editor, cx: &mut Context<Editor>) -> Option<f64> {
+    let max_row = max_scroll_row(editor, cx)?;
+    if max_row <= 0. {
+        return None;
+    }
+    Some((editor.scroll_position(cx).y / max_row).clamp(0., 1.))
+}
+
+/// How far the preview is scrolled, from 0 at the top to 1 at the bottom, or `None` when its
+/// content fits it.
+pub(crate) fn preview_scroll_fraction(scroll_handle: &ScrollHandle) -> Option<f64> {
+    let max_offset = scroll_handle.max_offset().y;
+    if max_offset <= Pixels::ZERO {
+        return None;
+    }
+    // The wheel moves the offset before the next layout clamps it.
+    let offset = (-scroll_handle.offset().y).clamp(Pixels::ZERO, max_offset);
+    Some(f64::from(offset / max_offset))
+}
+
 impl EventEmitter<MarkdownEditorViewEvent> for MarkdownEditorView {}
 
 impl Focusable for MarkdownEditorView {
@@ -304,6 +410,9 @@ impl Render for MarkdownEditorView {
                         .when(mode == MarkdownViewMode::Split, |this| {
                             this.border_l_1().border_color(cx.theme().colors().border)
                         })
+                        .on_scroll(cx.listener(|this, _: &ScrollEvent, window, cx| {
+                            this.scroll_editor_to_preview(window, cx);
+                        }))
                         .child(self.preview.clone()),
                 )
             })

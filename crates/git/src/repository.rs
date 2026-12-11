@@ -950,6 +950,15 @@ pub trait GitRepository: Send + Sync {
     /// Tag names, the most recently created first.
     fn tags(&self) -> BoxFuture<'_, Result<Vec<SharedString>>>;
 
+    /// The commit `revision` records for the submodule at `path`, if it has one.
+    fn submodule_commit(
+        &self,
+        _path: RepoPath,
+        _revision: String,
+    ) -> BoxFuture<'_, Result<Option<String>>> {
+        async { Ok(None) }.boxed()
+    }
+
     /// Branches HEAD recently moved between, the most recent first, read from the HEAD reflog.
     fn recent_branches(&self, limit: usize) -> BoxFuture<'_, Result<Vec<SharedString>>>;
 
@@ -1821,6 +1830,26 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn submodule_commit(
+        &self,
+        path: RepoPath,
+        revision: String,
+    ) -> BoxFuture<'_, Result<Option<String>>> {
+        let git_binary = self.git_binary();
+        self.executor
+            .spawn(async move {
+                // Unlike `cat-file`, `rev-parse` reads the tree entry without needing the
+                // commit object, which only the submodule has.
+                let spec = format!("{revision}:{}", path.as_unix_str());
+                Ok(git_binary
+                    .run(&["rev-parse", spec.as_str()])
+                    .await
+                    .ok()
+                    .filter(|sha| !sha.is_empty()))
+            })
+            .boxed()
+    }
+
     fn recent_branches(&self, limit: usize) -> BoxFuture<'_, Result<Vec<SharedString>>> {
         let git_binary = self.git_binary();
         self.executor
@@ -2028,6 +2057,41 @@ impl GitRepository for RealGitRepository {
                 "Failed to checkout files:\n{}",
                 String::from_utf8_lossy(&output.stderr),
             );
+
+            // For a submodule, `git checkout` only resets the commit recorded in the
+            // index; check that commit out in the submodule itself.
+            let output = git
+                .build_command(&["ls-files", "--stage", "-z", "--"])
+                .args(paths.iter().map(|path| path.as_unix_str()))
+                .output()
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Failed to list the checked out files:\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let submodule_paths = stdout
+                .split('\0')
+                .filter_map(|entry| {
+                    let (info, path) = entry.split_once('\t')?;
+                    info.starts_with(crate::commit::GITLINK_MODE)
+                        .then_some(path)
+                })
+                .collect::<Vec<_>>();
+            if !submodule_paths.is_empty() {
+                let output = git
+                    .build_command(&["submodule", "update", "--init", "--"])
+                    .envs(env.iter())
+                    .args(&submodule_paths)
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "Failed to check out the submodule's recorded commit:\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
             Ok(())
         }
         .boxed()
@@ -8505,5 +8569,60 @@ checkout: moving from release to feature/login
             None,
             "remote branches have no upstream"
         );
+    }
+
+    #[gpui::test]
+    async fn test_checkout_files_puts_a_submodule_back_on_its_recorded_commit(
+        cx: &mut TestAppContext,
+    ) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let submodule_origin = temp_dir.path().join("submodule-origin");
+        git_init_repo(&submodule_origin);
+        git_command(
+            &submodule_origin,
+            ["commit", "--allow-empty", "-m", "first"],
+        );
+        let recorded_sha = git_command_output(&submodule_origin, ["rev-parse", "HEAD"]);
+        git_command(
+            &submodule_origin,
+            ["commit", "--allow-empty", "-m", "second"],
+        );
+        let moved_sha = git_command_output(&submodule_origin, ["rev-parse", "HEAD"]);
+
+        let repo_dir = temp_dir.path().join("repo");
+        git_init_repo(&repo_dir);
+        git_command(
+            &repo_dir,
+            [
+                OsString::from("-c"),
+                OsString::from("protocol.file.allow=always"),
+                OsString::from("submodule"),
+                OsString::from("add"),
+                submodule_origin.as_os_str().into(),
+                OsString::from("sub"),
+            ],
+        );
+        let submodule_dir = repo_dir.join("sub");
+        git_command(
+            &submodule_dir,
+            ["checkout", "--quiet", recorded_sha.as_str()],
+        );
+        git_command(&repo_dir, ["add", "sub"]);
+        git_command(&repo_dir, ["commit", "-m", "add submodule"]);
+        git_command(&submodule_dir, ["checkout", "--quiet", moved_sha.as_str()]);
+        let repo = open_repository(&repo_dir, cx);
+
+        repo.checkout_files(Some("HEAD".into()), vec![repo_path("sub")], commit_envs())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            git_command_output(&submodule_dir, ["rev-parse", "HEAD"]),
+            recorded_sha,
+            "discarding the submodule's change checks its recorded commit out again"
+        );
+        assert_eq!(git_command_output(&repo_dir, ["status", "--porcelain"]), "");
     }
 }

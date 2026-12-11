@@ -328,6 +328,10 @@ impl MarkdownPreviewView {
         Some((view, index))
     }
 
+    pub(crate) fn scroll_handle(&self) -> &ScrollHandle {
+        &self.scroll_handle
+    }
+
     fn is_previewing(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
         self.active_editor.as_ref().is_some_and(|state| {
             state
@@ -2397,7 +2401,9 @@ mod tests {
     };
 
     use super::{MarkdownPreviewView, open_preview_url, reset_persisted_font_size};
-    use crate::markdown_editor_view::{MarkdownEditorView, MarkdownViewMode};
+    use crate::markdown_editor_view::{
+        MarkdownEditorView, MarkdownViewMode, editor_scroll_fraction, preview_scroll_fraction,
+    };
     use crate::{
         OpenPreview, OpenPreviewToTheSide, ShowEditorAndPreview, ShowEditorOnly, ShowPreviewOnly,
     };
@@ -5431,6 +5437,81 @@ mod tests {
         assert_eq!(
             editor_source_path(cx, &other_editor).as_ref(),
             rel_path("other.md")
+        );
+    }
+
+    #[gpui::test]
+    async fn split_markdown_tab_scrolls_its_editor_and_preview_together(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({
+                "long.md": (0..300)
+                    .map(|index| format!("Paragraph {index}\n\n"))
+                    .collect::<String>(),
+            }),
+            false,
+        )
+        .await;
+        cx.update(|cx| set_markdown_view_mode(cx, MarkdownViewModeContent::Split));
+        open_project_file(cx, &project, &multi_workspace, "long.md", None, true).await;
+        let view = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<MarkdownEditorView>(cx)
+                .expect("a Markdown file should open in a Markdown tab")
+        });
+        let (editor, preview) = view.read_with(cx, |view, _| {
+            (view.editor().clone(), view.preview().clone())
+        });
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        cx.run_until_parked();
+
+        let editor_fraction = |cx: &mut VisualTestContext| {
+            editor
+                .update(cx, |editor, cx| editor_scroll_fraction(editor, cx))
+                .expect("the editor should be laid out and scrollable")
+        };
+        let preview_fraction = |cx: &mut VisualTestContext| {
+            preview
+                .read_with(cx, |preview, _| {
+                    preview_scroll_fraction(&preview.scroll_handle)
+                })
+                .expect("the preview should be scrollable")
+        };
+        let preview_offset = |cx: &mut VisualTestContext| {
+            preview.read_with(cx, |preview, _| preview.scroll_handle.offset().y)
+        };
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 100.), window, cx);
+        });
+        cx.run_until_parked();
+        let scrolled_editor_fraction = editor_fraction(cx);
+        assert!(scrolled_editor_fraction > 0.);
+        assert!(
+            (preview_fraction(cx) - scrolled_editor_fraction).abs() < 0.01,
+            "scrolling the editor should scroll the preview"
+        );
+
+        let preview_center = cx
+            .debug_bounds("markdown-editor-view-preview")
+            .expect("the preview should be shown")
+            .center();
+        let offset_before_wheel = preview_offset(cx);
+        cx.simulate_event(gpui::ScrollEvent {
+            position: preview_center,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-300.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            preview_offset(cx),
+            offset_before_wheel - px(300.),
+            "the editor should not scroll the preview back"
+        );
+        let wheeled_preview_fraction = preview_fraction(cx);
+        assert!(wheeled_preview_fraction > scrolled_editor_fraction);
+        assert!(
+            (editor_fraction(cx) - wheeled_preview_fraction).abs() < 0.01,
+            "scrolling the preview should scroll the editor"
         );
     }
 

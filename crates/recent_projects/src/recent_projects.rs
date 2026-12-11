@@ -20,15 +20,18 @@ use remote::RemoteConnectionOptions;
 pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
 pub use remote_connections::{navigate_to_positions, open_remote_project};
 
+use db::kvp::KeyValueStore;
 use disconnected_overlay::DisconnectedOverlay;
 use fuzzy_nucleo::{
     MaxResults, StringMatch, StringMatchCandidate, StringMatchOptions, match_strings,
 };
 use gpui::{
-    Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    MouseButton, MouseDownEvent, Pixels, Point, Subscription, Task, TaskExt, WeakEntity, Window,
-    actions, anchored, deferred, px,
+    Action, AnyElement, App, Context, CursorStyle, DismissEvent, DragMoveEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent, Pixels, Point,
+    StatefulInteractiveElement as _, Subscription, Task, TaskExt, WeakEntity, Window, actions,
+    anchored, deferred, px,
 };
+use serde::{Deserialize, Serialize};
 
 use picker::{
     Picker, PickerDelegate, ScrollBehavior,
@@ -161,6 +164,8 @@ enum GroupNamingTarget {
         project: Option<GroupedProject>,
     },
     Rename(GroupId),
+    /// Gives a project a name of its own; an empty name restores its folder names.
+    RenameProject(GroupedProject),
 }
 
 /// While set, the query editor holds the name of a group being created or renamed.
@@ -598,7 +603,70 @@ pub fn add_wsl_distro(
 
 pub struct RecentProjects {
     pub picker: Entity<Picker<RecentProjectsDelegate>>,
+    /// Set for the title bar popover, which is resized by its right and bottom edges.
+    resize: Option<PopoverResize>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The popover's width and its list's max height, in rems, remembered across the app.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct PopoverSize {
+    width: f32,
+    list_height: f32,
+}
+
+impl PopoverSize {
+    const NAMESPACE: &str = "recent_projects_popover";
+    const KEY: &str = "size";
+
+    fn load(cx: &App) -> Option<Self> {
+        let value = KeyValueStore::global(cx)
+            .scoped(Self::NAMESPACE)
+            .read(Self::KEY)
+            .log_err()??;
+        serde_json::from_str(&value).log_err()
+    }
+
+    fn save(self, cx: &App) {
+        let store = KeyValueStore::global(cx);
+        let value = serde_json::to_string(&self);
+        cx.background_spawn(async move {
+            store
+                .scoped(Self::NAMESPACE)
+                .write(Self::KEY.to_string(), value?)
+                .await
+        })
+        .detach_and_log_err(cx);
+    }
+}
+
+struct PopoverResize {
+    /// The size the popover opens at, also the smallest it can be resized to.
+    default_size: PopoverSize,
+    size: PopoverSize,
+    /// Where the pointer was and how big the popover was when a resize handle was pressed.
+    start: Option<(Point<Pixels>, PopoverSize)>,
+    /// Whether a resize handle is being dragged; the new size is saved once it is released.
+    is_resizing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeEdge {
+    Right,
+    Bottom,
+    Corner,
+}
+
+/// The drag payload of a resize handle.
+#[derive(Clone, Copy)]
+struct ResizeDrag(ResizeEdge);
+
+struct ResizeDragPreview;
+
+impl Render for ResizeDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
 }
 
 impl ModalView for RecentProjects {
@@ -634,6 +702,26 @@ impl RecentProjects {
         let picker_focus_handle = picker.focus_handle(cx);
         picker.update(cx, |picker, _| {
             picker.delegate.focus_handle = picker_focus_handle;
+        });
+
+        let resize = (style == ProjectPickerStyle::Popover).then(|| {
+            let default_size = PopoverSize {
+                width: rem_width,
+                list_height: picker::DEFAULT_MODAL_MAX_HEIGHT.0,
+            };
+            let size = PopoverSize::load(cx).map_or(default_size, |size| PopoverSize {
+                width: size.width.max(default_size.width),
+                list_height: size.list_height.max(default_size.list_height),
+            });
+            picker.update(cx, |picker, cx| {
+                picker.set_size(rems(size.width), rems(size.list_height), cx)
+            });
+            PopoverResize {
+                default_size,
+                size,
+                start: None,
+                is_resizing: false,
+            }
         });
 
         let mut subscriptions = vec![
@@ -677,7 +765,98 @@ impl RecentProjects {
         .detach();
         Self {
             picker,
+            resize,
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn resize(
+        &mut self,
+        event: &DragMoveEvent<ResizeDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(resize) = self.resize.as_mut() else {
+            return;
+        };
+        let Some((start_position, start_size)) = resize.start else {
+            return;
+        };
+        resize.is_resizing = true;
+        let ResizeDrag(edge) = *event.drag(cx);
+        let rem_size = window.rem_size();
+        let delta = event.event.position - start_position;
+        // Keep the popover inside the window, leaving room for the search bar and the footer.
+        let viewport = window.viewport_size();
+        let max_width = (viewport.width - event.bounds.origin.x) / rem_size - 1.;
+        let max_list_height = (viewport.height - event.bounds.origin.y) / rem_size - 9.;
+        let mut size = start_size;
+        if edge != ResizeEdge::Bottom {
+            size.width = (start_size.width + delta.x / rem_size)
+                .min(max_width)
+                .max(resize.default_size.width);
+        }
+        if edge != ResizeEdge::Right {
+            size.list_height = (start_size.list_height + delta.y / rem_size)
+                .min(max_list_height)
+                .max(resize.default_size.list_height);
+        }
+        if size != resize.size {
+            resize.size = size;
+            self.picker.update(cx, |picker, cx| {
+                picker.set_size(rems(size.width), rems(size.list_height), cx)
+            });
+            cx.notify();
+        }
+    }
+
+    fn render_resize_handle(
+        &self,
+        edge: ResizeEdge,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = match edge {
+            ResizeEdge::Right => "recent-projects-resize-right",
+            ResizeEdge::Bottom => "recent-projects-resize-bottom",
+            ResizeEdge::Corner => "recent-projects-resize-corner",
+        };
+        let corner_size = px(12.);
+        let edge_size = px(6.);
+        let handle = div()
+            .id(id)
+            .absolute()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if let Some(resize) = this.resize.as_mut() {
+                        resize.start = Some((event.position, resize.size));
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_drag(ResizeDrag(edge), |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| ResizeDragPreview)
+            });
+        match edge {
+            ResizeEdge::Right => handle
+                .top_0()
+                .right_0()
+                .bottom(corner_size)
+                .w(edge_size)
+                .cursor(CursorStyle::ResizeLeftRight),
+            ResizeEdge::Bottom => handle
+                .left_0()
+                .bottom_0()
+                .right(corner_size)
+                .h(edge_size)
+                .cursor(CursorStyle::ResizeUpDown),
+            ResizeEdge::Corner => handle
+                .right_0()
+                .bottom_0()
+                .size(corner_size)
+                .cursor(CursorStyle::ResizeUpLeftDownRight),
         }
     }
 
@@ -871,6 +1050,19 @@ impl Focusable for RecentProjects {
 
 impl Render for RecentProjects {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A finished resize is remembered for the next time the popover opens.
+        if let Some(resize) = self.resize.as_mut()
+            && resize.is_resizing
+            && !cx.has_active_drag()
+        {
+            resize.is_resizing = false;
+            resize.start = None;
+            resize.size.save(cx);
+        }
+        let resize_handles = self.resize.is_some().then(|| {
+            [ResizeEdge::Right, ResizeEdge::Bottom, ResizeEdge::Corner]
+                .map(|edge| self.render_resize_handle(edge, cx))
+        });
         let context_menu =
             self.picker
                 .read(cx)
@@ -887,7 +1079,11 @@ impl Render for RecentProjects {
             .on_action(cx.listener(Self::handle_remove_selected))
             .on_action(cx.listener(Self::handle_add_to_workspace))
             .on_action(cx.listener(Self::handle_new_project_group))
+            .when(resize_handles.is_some(), |this| {
+                this.relative().on_drag_move(cx.listener(Self::resize))
+            })
             .child(self.picker.clone())
+            .children(resize_handles.into_iter().flatten())
             .children(context_menu)
     }
 }
@@ -983,6 +1179,7 @@ impl PickerDelegate for RecentProjectsDelegate {
         match self.group_naming.as_ref().map(|naming| &naming.target) {
             Some(GroupNamingTarget::NewGroup { .. }) => "Name of the new group…".into(),
             Some(GroupNamingTarget::Rename(_)) => "New name of the group…".into(),
+            Some(GroupNamingTarget::RenameProject(_)) => "New name of the project…".into(),
             None => "Search projects…".into(),
         }
     }
@@ -1199,7 +1396,7 @@ impl PickerDelegate for RecentProjectsDelegate {
     ) -> Option<String> {
         let naming = self.group_naming.as_ref()?;
         let name = naming.name.trim().to_string();
-        if name.is_empty() {
+        if name.is_empty() && !matches!(naming.target, GroupNamingTarget::RenameProject(_)) {
             return None;
         }
         let target = naming.target.clone();
@@ -1212,6 +1409,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 }
             }
             GroupNamingTarget::Rename(group) => groups.rename_group(group, &name),
+            GroupNamingTarget::RenameProject(project) => groups.rename_project(project, &name),
         });
         cx.defer_in(window, |picker, window, cx| {
             picker.refresh_placeholder(window, cx)
@@ -1376,6 +1574,11 @@ impl PickerDelegate for RecentProjectsDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
+        // The popover packs the rows so more projects fit; the modal keeps the roomier rows.
+        let spacing = match self.style {
+            ProjectPickerStyle::Popover => ListItemSpacing::Dense,
+            ProjectPickerStyle::Modal => ListItemSpacing::Sparse,
+        };
         match self.filtered_entries.get(ix)? {
             ProjectPickerEntry::Header(title) => Some(
                 v_flex()
@@ -1432,7 +1635,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                     ListItem::new(ix)
                         .toggle_state(selected)
                         .inset(true)
-                        .spacing(ListItemSpacing::Sparse)
+                        .spacing(spacing)
                         .child(
                             h_flex()
                                 .id("open_folder_item")
@@ -1584,13 +1787,13 @@ impl PickerDelegate for RecentProjectsDelegate {
                     .into_any_element();
 
                 let grouped_project = GroupedProject::from_key(key);
-                let label = grouped_project.display_name().into();
+                let label = project_groups(cx).project_label(&grouped_project).into();
                 Some(Self::wrap_groupable_row(
                     ix,
                     ListItem::new(ix)
                         .inset(true)
                         .toggle_state(selected)
-                        .spacing(ListItemSpacing::Sparse)
+                        .spacing(spacing)
                         .child(
                             h_flex()
                                 .id("open_project_info_container")
@@ -1600,7 +1803,12 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 .when(show_icon, |this| {
                                     this.child(Icon::new(icon).color(Color::Muted))
                                 })
-                                .child(self.render_project_label(highlighted_match, window, cx))
+                                .child(self.render_project_label(
+                                    &grouped_project,
+                                    highlighted_match,
+                                    window,
+                                    cx,
+                                ))
                                 .tooltip(Tooltip::text(tooltip_path)),
                         )
                         .end_slot(secondary_actions)
@@ -1757,14 +1965,14 @@ impl PickerDelegate for RecentProjectsDelegate {
                 });
                 let show_icon = self.filtered_entries_include_remote_project();
                 let grouped_project = GroupedProject::from_key(&workspace.project_group_key());
-                let label = grouped_project.display_name().into();
+                let label = project_groups(cx).project_label(&grouped_project).into();
 
                 Some(Self::wrap_groupable_row(
                     ix,
                     ListItem::new(ix)
                         .toggle_state(selected)
                         .inset(true)
-                        .spacing(ListItemSpacing::Sparse)
+                        .spacing(spacing)
                         .child(
                             h_flex()
                                 .id("project_info_container")
@@ -1775,7 +1983,12 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 .when(show_icon, |this| {
                                     this.child(Icon::new(icon).color(Color::Muted))
                                 })
-                                .child(self.render_project_label(highlighted_match, window, cx))
+                                .child(self.render_project_label(
+                                    &grouped_project,
+                                    highlighted_match,
+                                    window,
+                                    cx,
+                                ))
                                 .tooltip(move |_, cx| {
                                     Tooltip::with_meta(
                                         primary_confirm_tooltip,
@@ -1877,7 +2090,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let row = ListItem::new(ix)
                     .toggle_state(selected)
                     .inset(true)
-                    .spacing(ListItemSpacing::Sparse)
+                    .spacing(spacing)
                     .indent_level(*depth)
                     .indent_step_size(px(12.))
                     .toggle(*expanded)
@@ -1950,11 +2163,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                         });
                     }));
 
-                let label = project.display_name().into();
+                let label = project_groups(cx).project_label(&project).into();
                 let row = ListItem::new(ix)
                     .toggle_state(selected)
                     .inset(true)
-                    .spacing(ListItemSpacing::Sparse)
+                    .spacing(spacing)
                     .indent_level(*depth)
                     .indent_step_size(px(12.))
                     .child(
@@ -1963,10 +2176,18 @@ impl PickerDelegate for RecentProjectsDelegate {
                             .w_full()
                             .min_w_0()
                             .gap_2p5()
+                            // Marks a project as an item of the group above, whose header is
+                            // as large as the project names.
+                            .child(Label::new("•").color(Color::Muted))
                             .when(show_icon, |this| {
                                 this.child(Icon::new(icon).color(Color::Muted))
                             })
-                            .child(self.render_project_label(highlighted_match, window, cx))
+                            .child(self.render_project_label(
+                                &project,
+                                highlighted_match,
+                                window,
+                                cx,
+                            ))
                             .tooltip(Tooltip::text(tooltip_path)),
                     )
                     .end_slot(remove_from_group)
@@ -1983,10 +2204,18 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let naming = self.group_naming.as_ref()?;
                 let name = naming.name.trim();
                 let label = if name.is_empty() {
-                    "Type a group name and press Enter (Escape cancels)".to_string()
+                    match &naming.target {
+                        GroupNamingTarget::RenameProject(_) => {
+                            "Press Enter to restore the folder name (Escape cancels)".to_string()
+                        }
+                        _ => "Type a group name and press Enter (Escape cancels)".to_string(),
+                    }
                 } else {
                     match &naming.target {
                         GroupNamingTarget::Rename(_) => format!("Rename group to “{name}”"),
+                        GroupNamingTarget::RenameProject(_) => {
+                            format!("Rename project to “{name}”")
+                        }
                         GroupNamingTarget::NewGroup {
                             parent: Some(parent),
                             ..
@@ -2006,7 +2235,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                     ListItem::new(ix)
                         .toggle_state(selected)
                         .inset(true)
-                        .spacing(ListItemSpacing::Sparse)
+                        .spacing(spacing)
                         .start_slot(
                             Icon::new(IconName::Folder)
                                 .size(IconSize::Small)
@@ -2510,24 +2739,36 @@ fn open_local_project(
 }
 
 impl RecentProjectsDelegate {
-    /// The modal lists each path on a line of its own; the narrow popover puts all of them on one
-    /// small line cut from the start, so the project folder at its end stays visible.
+    /// The modal lists each path on a line of its own; the popover puts all of them after the
+    /// name, on the same line in an extra small font, cut from the start so the project folder
+    /// at the end stays visible.
     fn render_project_label(
         &self,
+        project: &GroupedProject,
         mut highlighted: HighlightedMatchWithPaths,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        // A name the user gave the project replaces its folder names; the path still shows them.
+        if let Some(name) = project_groups(cx).project_name(&project.key()) {
+            highlighted.match_label = HighlightedMatch {
+                text: name.to_string(),
+                highlight_positions: Vec::new(),
+                color: highlighted.match_label.color,
+            };
+        }
         if self.render_paths {
             return highlighted.render(window, cx).into_any_element();
         }
         let path_line = project_path_line(std::mem::take(&mut highlighted.paths));
-        v_flex()
+        h_flex()
             .min_w_0()
-            .child(highlighted.render(window, cx))
+            .gap_2()
+            .items_baseline()
+            .child(div().flex_none().child(highlighted.render(window, cx)))
             .child(
                 HighlightedLabel::new(path_line.text, path_line.highlight_positions)
-                    .size(LabelSize::Small)
+                    .size(LabelSize::XSmall)
                     .color(Color::Muted)
                     .single_line()
                     .truncate_start(),
@@ -2557,6 +2798,7 @@ impl RecentProjectsDelegate {
                 .group(*group)
                 .map(|group| group.name.clone())
                 .unwrap_or_default(),
+            GroupNamingTarget::RenameProject(project) => project_groups(cx).project_label(project),
             GroupNamingTarget::NewGroup { .. } => String::new(),
         };
         picker.delegate.group_naming = Some(GroupNaming {
@@ -2604,6 +2846,7 @@ impl RecentProjectsDelegate {
         let menu = match target {
             GroupTarget::Project(project) => {
                 let current_group = groups.group_of(&project.key());
+                let has_custom_name = groups.project_name(&project.key()).is_some();
                 let move_targets: Vec<_> = group_paths
                     .into_iter()
                     .filter(|(group, _)| Some(*group) != current_group)
@@ -2646,7 +2889,28 @@ impl RecentProjectsDelegate {
                             )
                         }
                     };
-                    menu.submenu("Move to Group", submenu)
+                    let rename = {
+                        let project = project.clone();
+                        Self::on_picker(&picker, move |picker, window, cx| {
+                            let target = GroupNamingTarget::RenameProject(project.clone());
+                            Self::start_group_naming(picker, target, window, cx);
+                        })
+                    };
+                    let reset_name = {
+                        let project = project.clone();
+                        Self::on_picker(&picker, move |picker, window, cx| {
+                            let project = project.clone();
+                            Self::change_groups(picker, window, cx, |groups| {
+                                groups.rename_project(project, "")
+                            });
+                        })
+                    };
+                    menu.entry("Rename…", None, rename)
+                        .when(has_custom_name, |menu| {
+                            menu.entry("Reset Name", None, reset_name)
+                        })
+                        .separator()
+                        .submenu("Move to Group", submenu)
                         .when(current_group.is_some(), |menu| {
                             let key = project.key();
                             menu.entry(

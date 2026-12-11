@@ -3,14 +3,15 @@ use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture};
 use git::{
-    repository::RepoPath,
+    repository::{CommitDetails, RepoPath},
     status::{DiffTreeType, FileStatus, StatusCode, TrackedStatus, TreeDiff, TreeDiffStatus},
 };
 use gpui::{
-    App, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task, WeakEntity,
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription,
+    Task, WeakEntity,
 };
 
-use language::Buffer;
+use language::{Buffer, Capability};
 use sum_tree::SumTree;
 use text::BufferId;
 use util::ResultExt;
@@ -40,6 +41,8 @@ impl DiffBase {
 pub struct DiffBufferList {
     diff_base: DiffBase,
     repo: Option<Entity<Repository>>,
+    /// Lists the changes of every repository of the project, not just `repo`.
+    all_repositories: bool,
     git_store: WeakEntity<GitStore>,
     committed_tree_diff: Option<TreeDiff>,
     tree_diff: Option<TreeDiff>,
@@ -77,10 +80,16 @@ impl DiffBufferList {
                     | RepositoryEvent::HeadChanged
                     | RepositoryEvent::BranchListChanged,
                     _,
-                ) => this
-                    .repo
-                    .as_ref()
-                    .is_some_and(|repo| repo.read(cx).snapshot().id == *event_repo_id),
+                ) => {
+                    this.all_repositories
+                        || this
+                            .repo
+                            .as_ref()
+                            .is_some_and(|repo| repo.read(cx).snapshot().id == *event_repo_id)
+                }
+                GitStoreEvent::RepositoryAdded | GitStoreEvent::RepositoryRemoved(_) => {
+                    this.all_repositories
+                }
                 _ => false,
             };
 
@@ -101,6 +110,7 @@ impl DiffBufferList {
         Self {
             diff_base: source,
             repo,
+            all_repositories: false,
             git_store: git_store.downgrade(),
             committed_tree_diff: None,
             tree_diff: None,
@@ -115,6 +125,44 @@ impl DiffBufferList {
 
     pub fn diff_base(&self) -> &DiffBase {
         &self.diff_base
+    }
+
+    /// Lists the changes of every repository of the project, grouped by repository,
+    /// instead of only those of the current one. Not for merge-base diffs.
+    pub fn with_all_repositories(mut self) -> Self {
+        self.all_repositories = true;
+        self
+    }
+
+    /// The repositories whose changes are listed, in display order.
+    fn listed_repositories(&self, cx: &App) -> Vec<Entity<Repository>> {
+        if !self.all_repositories {
+            return self.repo.iter().cloned().collect();
+        }
+        let Some(git_store) = self.git_store.upgrade() else {
+            return Vec::new();
+        };
+        let mut repositories = git_store
+            .read(cx)
+            .repositories()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        repositories.sort_by(|left, right| {
+            left.read(cx)
+                .work_directory_abs_path
+                .cmp(&right.read(cx).work_directory_abs_path)
+        });
+        repositories
+    }
+
+    /// The position of `repo`'s group among the listed repositories; 0 when only one
+    /// repository is listed.
+    pub fn group_for_repo(&self, repo: &Entity<Repository>, cx: &App) -> u64 {
+        self.listed_repositories(cx)
+            .iter()
+            .position(|listed| listed == repo)
+            .unwrap_or(0) as u64
     }
 
     pub fn set_repo(&mut self, repo: Option<Entity<Repository>>, cx: &mut Context<Self>) {
@@ -181,6 +229,12 @@ impl DiffBufferList {
         let (repo, path) = git_store
             .read(cx)
             .repository_and_path_for_buffer_id(buffer_id, cx)?;
+        if self.all_repositories {
+            return repo
+                .read(cx)
+                .status_for_path(&path)
+                .map(|entry| entry.status);
+        }
         (self.repo() == Some(&repo))
             .then(|| self.status_for_path(&path, cx))
             .flatten()
@@ -327,9 +381,6 @@ impl DiffBufferList {
     #[instrument(skip_all)]
     pub fn load_buffers(&mut self, cx: &mut Context<Self>) -> Vec<DiffBuffer> {
         let mut output = Vec::default();
-        let Some(repo) = self.repo.clone() else {
-            return output;
-        };
         if self.diff_base.is_merge_base() && self.tree_diff.is_none() {
             return output;
         }
@@ -337,9 +388,8 @@ impl DiffBufferList {
         let Some(git_store) = self.git_store.upgrade() else {
             return output;
         };
-        {
-            let mut seen = HashSet::default();
-
+        let mut seen = HashSet::default();
+        for (group, repo) in self.listed_repositories(cx).into_iter().enumerate() {
             for item in repo.read(cx).cached_status() {
                 let status = match self.diff_base {
                     DiffBase::Head => Some(item.status),
@@ -368,21 +418,54 @@ impl DiffBufferList {
                     .as_ref()
                     .and_then(|tree| tree.entries.get(&item.repo_path))
                     .cloned();
-                let task = Self::load_buffer(
-                    self.diff_base.clone(),
-                    branch_diff,
-                    project_path,
-                    repo.clone(),
-                    git_store.clone(),
-                    cx,
-                );
+                // A submodule's entry has no file to diff.
+                let submodule_abs_path = repo
+                    .read(cx)
+                    .work_directory_abs_path
+                    .join(item.repo_path.as_std_path());
+                let submodule = (self.diff_base == DiffBase::Head)
+                    .then(|| {
+                        git_store
+                            .read(cx)
+                            .repositories()
+                            .values()
+                            .find(|candidate| {
+                                *candidate.read(cx).work_directory_abs_path == *submodule_abs_path
+                            })
+                            .cloned()
+                    })
+                    .flatten();
+                let task = match submodule {
+                    Some(submodule) => Self::load_submodule_buffer(
+                        repo.clone(),
+                        submodule,
+                        item.repo_path.clone(),
+                        cx,
+                    ),
+                    None => Self::load_buffer(
+                        self.diff_base.clone(),
+                        branch_diff,
+                        project_path,
+                        repo.clone(),
+                        git_store.clone(),
+                        cx,
+                    ),
+                };
 
                 output.push(DiffBuffer {
                     repo_path: item.repo_path,
                     load: task,
                     file_status: status,
+                    repo: repo.clone(),
+                    group: group as u64,
                 });
             }
+        }
+        {
+            let Some(repo) = self.repo.clone() else {
+                output.sort_by(|left, right| left.repo_path.cmp(&right.repo_path));
+                return output;
+            };
             let Some(tree_diff) = self.tree_diff.as_ref() else {
                 output.sort_by(|left, right| left.repo_path.cmp(&right.repo_path));
                 return output;
@@ -409,11 +492,73 @@ impl DiffBufferList {
                     repo_path: path.clone(),
                     load: task,
                     file_status: diff_status_to_file_status(branch_diff),
+                    repo: repo.clone(),
+                    group: 0,
                 });
             }
         }
         output.sort_by(|left, right| left.repo_path.cmp(&right.repo_path));
         output
+    }
+
+    /// Describes a submodule's change as text: the commit the superproject's `HEAD`
+    /// records for it and the commit checked out in it, each with its subject.
+    fn load_submodule_buffer(
+        repo: Entity<Repository>,
+        submodule: Entity<Repository>,
+        repo_path: RepoPath,
+        cx: &Context<Self>,
+    ) -> LocalBoxFuture<'static, Result<LoadedDiffBuffer>> {
+        let mut cx = cx.to_async();
+        async move {
+            let cx = &mut cx;
+            let recorded_sha = repo
+                .update(cx, |repo, _| {
+                    repo.submodule_commit(repo_path.clone(), "HEAD".to_string())
+                })
+                .await??;
+            let recorded = match recorded_sha {
+                Some(sha) => Some(
+                    submodule
+                        .update(cx, |submodule, _| submodule.show(sha.clone()))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_else(|| CommitDetails {
+                            sha: sha.into(),
+                            ..CommitDetails::default()
+                        }),
+                ),
+                None => None,
+            };
+            let checked_out = submodule.read_with(cx, |submodule, _| submodule.head_commit.clone());
+
+            let header = format!("Submodule {}\n", repo_path.as_unix_str());
+            let base_text = format!("{header}{}", describe_submodule_commit(recorded.as_ref()));
+            let text = format!(
+                "{header}{}",
+                describe_submodule_commit(checked_out.as_ref())
+            );
+            let buffer = cx.new(|cx| {
+                let mut buffer = Buffer::local(text, cx);
+                buffer.set_capability(Capability::ReadOnly, cx);
+                buffer
+            });
+            let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+            let diff = cx.new(|cx| BufferDiff::new(&snapshot, None, None, cx));
+            diff.update(cx, |diff, cx| {
+                diff.set_base_text(Some(base_text.into()), snapshot, cx)
+            })
+            .await;
+
+            Ok(LoadedDiffBuffer {
+                display_buffer: buffer.clone(),
+                main_buffer: buffer,
+                diff,
+                conflict_set: None,
+            })
+        }
+        .boxed_local()
     }
 
     #[instrument(skip_all)]
@@ -565,6 +710,22 @@ fn diff_status_to_file_status(branch_diff: &git::status::TreeDiffStatus) -> File
     file_status
 }
 
+/// `Subproject commit <short sha> <subject>`, as git prints a submodule's change.
+fn describe_submodule_commit(commit: Option<&CommitDetails>) -> String {
+    let Some(commit) = commit else {
+        return "Subproject commit (none)\n".to_string();
+    };
+    let short_sha = commit
+        .sha
+        .get(..git::SHORT_SHA_LENGTH)
+        .unwrap_or(commit.sha.as_ref());
+    let subject = commit.message.lines().next().unwrap_or_default();
+    format!("Subproject commit {short_sha} {subject}")
+        .trim_end()
+        .to_string()
+        + "\n"
+}
+
 #[derive(Debug)]
 pub struct LoadedDiffBuffer {
     pub display_buffer: Entity<Buffer>,
@@ -582,4 +743,38 @@ pub struct DiffBuffer {
     pub file_status: FileStatus,
     /// Not started until polled, so the consumer controls load concurrency.
     pub load: LocalBoxFuture<'static, Result<LoadedDiffBuffer>>,
+    /// The repository the file belongs to.
+    pub repo: Entity<Repository>,
+    /// The position of the repository's group when every repository is listed, else 0.
+    pub group: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_describe_submodule_commit() {
+        let commit = CommitDetails {
+            sha: "859d663aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            message: "Add retries\n\nLonger description".into(),
+            ..CommitDetails::default()
+        };
+        assert_eq!(
+            describe_submodule_commit(Some(&commit)),
+            "Subproject commit 859d663 Add retries\n"
+        );
+        let unreadable = CommitDetails {
+            sha: "f25bdcbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            ..CommitDetails::default()
+        };
+        assert_eq!(
+            describe_submodule_commit(Some(&unreadable)),
+            "Subproject commit f25bdcb\n"
+        );
+        assert_eq!(
+            describe_submodule_commit(None),
+            "Subproject commit (none)\n"
+        );
+    }
 }

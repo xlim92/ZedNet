@@ -43,7 +43,7 @@ const MAX_CONCURRENT_BUFFER_LOADS: usize = 16;
 
 struct BufferSubscriptions {
     _diff: Entity<BufferDiff>,
-    display_buffer: Entity<Buffer>,
+    _display_buffer: Entity<Buffer>,
     _diff_subscription: Subscription,
     _conflict_set: Option<Entity<ConflictSet>>,
     _conflict_set_subscription: Option<Subscription>,
@@ -53,7 +53,7 @@ pub struct DiffMultibuffer {
     multibuffer: Entity<MultiBuffer>,
     branch_diff: Entity<diff_buffer_list::DiffBufferList>,
     editor: Entity<SplittableEditor>,
-    buffer_subscriptions: HashMap<RepoPath, BufferSubscriptions>,
+    buffer_subscriptions: HashMap<PathKey, BufferSubscriptions>,
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     pending_scroll: Option<PathKey>,
@@ -215,11 +215,13 @@ impl DiffMultibuffer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(git_repo) = self.branch_diff.read(cx).repo() else {
+        let branch_diff = self.branch_diff.read(cx);
+        let Some(git_repo) = branch_diff.repo() else {
             return;
         };
-        let repo = git_repo.read(cx);
-        let path_key = project_diff_path_key(repo, &entry.repo_path, entry.status, cx);
+        let group = branch_diff.group_for_repo(git_repo, cx);
+        let path_key =
+            project_diff_path_key(git_repo.read(cx), &entry.repo_path, entry.status, group, cx);
 
         self.move_to_path(path_key, window, cx)
     }
@@ -472,10 +474,10 @@ impl DiffMultibuffer {
             })
         });
         self.buffer_subscriptions.insert(
-            repo_path,
+            path_key.clone(),
             BufferSubscriptions {
                 _diff: diff.clone(),
-                display_buffer: display_buffer.clone(),
+                _display_buffer: display_buffer.clone(),
                 _diff_subscription: diff_subscription,
                 _conflict_set: conflict_set.clone(),
                 _conflict_set_subscription: conflict_set_subscription,
@@ -601,14 +603,10 @@ impl DiffMultibuffer {
     #[instrument(skip(this, cx))]
     pub(crate) async fn refresh(this: WeakEntity<Self>, cx: &mut AsyncWindowContext) -> Result<()> {
         let (entries, list_was_loading) = this.update(cx, |this, cx| {
-            let (repo, buffers_to_load, list_was_loading) =
+            let (buffers_to_load, list_was_loading) =
                 this.branch_diff.update(cx, |branch_diff, cx| {
                     let load_buffers = branch_diff.load_buffers(cx);
-                    (
-                        branch_diff.repo().cloned(),
-                        load_buffers,
-                        branch_diff.is_awaiting_tree_diff(),
-                    )
+                    (load_buffers, branch_diff.is_awaiting_tree_diff())
                 });
             let mut previous_paths = this
                 .multibuffer
@@ -619,35 +617,23 @@ impl DiffMultibuffer {
                 .collect::<HashMap<_, _>>();
 
             let mut entries = BTreeMap::new();
-            let mut live_repo_paths = HashSet::default();
-            if let Some(repo) = repo {
-                let repo = repo.read(cx);
-                for diff_buffer in buffers_to_load {
-                    live_repo_paths.insert(diff_buffer.repo_path.clone());
-                    let path_key = project_diff_path_key(
-                        &repo,
-                        &diff_buffer.repo_path,
-                        diff_buffer.file_status,
-                        cx,
-                    );
-                    previous_paths.remove(&path_key);
-                    entries.insert(path_key, diff_buffer);
-                }
+            let mut live_path_keys = HashSet::default();
+            for diff_buffer in buffers_to_load {
+                let path_key = project_diff_path_key(
+                    diff_buffer.repo.read(cx),
+                    &diff_buffer.repo_path,
+                    diff_buffer.file_status,
+                    diff_buffer.group,
+                    cx,
+                );
+                live_path_keys.insert(path_key.clone());
+                previous_paths.remove(&path_key);
+                entries.insert(path_key, diff_buffer);
             }
-
-            let repo_path_by_display_id = this
-                .buffer_subscriptions
-                .iter()
-                .map(|(repo_path, sub)| {
-                    (sub.display_buffer.read(cx).remote_id(), repo_path.clone())
-                })
-                .collect::<HashMap<_, _>>();
 
             this.editor.update(cx, |editor, cx| {
                 for (path, buffer_id) in previous_paths {
-                    if let Some(repo_path) = repo_path_by_display_id.get(&buffer_id) {
-                        this.buffer_subscriptions.remove(repo_path);
-                    }
+                    this.buffer_subscriptions.remove(&path);
                     editor.rhs_editor().update(cx, |editor, cx| {
                         conflict_view::buffers_removed(editor, &[buffer_id], cx);
                     });
@@ -658,7 +644,7 @@ impl DiffMultibuffer {
             });
 
             this.buffer_subscriptions
-                .retain(|repo_path, _| live_repo_paths.contains(repo_path));
+                .retain(|path_key, _| live_path_keys.contains(path_key));
 
             (entries, list_was_loading)
         })?;
@@ -671,6 +657,7 @@ impl DiffMultibuffer {
                 repo_path,
                 file_status,
                 load,
+                ..
             } = entry;
             load.map(move |loaded| (path_key, repo_path, file_status, loaded))
         }))
@@ -960,6 +947,8 @@ impl Render for DiffMultibuffer {
 const CONFLICT_SORT_PREFIX: u64 = 1;
 const TRACKED_SORT_PREFIX: u64 = 2;
 const NEW_SORT_PREFIX: u64 = 3;
+/// Leaves room for the status prefixes above within each repository's group.
+const REPOSITORY_GROUP_SORT_STRIDE: u64 = 10;
 
 /// Computes a stable [`PathKey`] for a buffer in the project diff.
 ///
@@ -974,14 +963,18 @@ const NEW_SORT_PREFIX: u64 = 3;
 /// ordering reproduces the git panel's order. The path here is only ever used
 /// for sorting and multibuffer identity; the path shown in the UI comes from the
 /// buffer's own `File`.
+///
+/// When the diff lists several repositories, `group` is the position of the file's
+/// repository, so each repository's files stay together.
 pub(crate) fn project_diff_path_key(
     repo: &Repository,
     repo_path: &RepoPath,
     status: FileStatus,
+    group: u64,
     cx: &App,
 ) -> PathKey {
     let settings = GitPanelSettings::get_global(cx);
-    let sort_prefix = if settings.group_by != GitPanelGroupBy::Status {
+    let status_prefix = if settings.group_by != GitPanelGroupBy::Status {
         TRACKED_SORT_PREFIX
     } else if repo.had_conflict_on_last_merge_head_change(repo_path) {
         CONFLICT_SORT_PREFIX
@@ -991,7 +984,7 @@ pub(crate) fn project_diff_path_key(
         TRACKED_SORT_PREFIX
     };
     let path = project_diff_sort_path(repo_path, settings.tree_view, settings.sort_by);
-    PathKey::with_sort_prefix(sort_prefix, path)
+    PathKey::with_sort_prefix(group * REPOSITORY_GROUP_SORT_STRIDE + status_prefix, path)
 }
 
 fn project_diff_sort_path(

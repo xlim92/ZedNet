@@ -123,6 +123,8 @@ const TREE_INDENT: f32 = 16.0;
 const MAX_HISTORY_TAG_CHIPS: usize = 3;
 // Horizontal offset that aligns the tree indent guides with the row icon column.
 const INDENT_GUIDE_LEFT_OFFSET: gpui::Pixels = gpui::px(19.);
+// The staging checkbox and its gap, shown before each row's icon.
+const CHECKBOX_COLUMN_WIDTH: gpui::Pixels = gpui::px(24.);
 
 actions!(
     git_panel,
@@ -1738,6 +1740,12 @@ impl GitPanel {
                     ) => {
                         this.default_branch_may_have_changed(window, cx);
                     }
+                    // Other repositories' changes are listed below the active one.
+                    GitStoreEvent::RepositoryUpdated(
+                        _,
+                        RepositoryEvent::StatusesChanged | RepositoryEvent::HeadChanged,
+                        false,
+                    ) => cx.notify(),
                     GitStoreEvent::RepositoryUpdated(_, _, _) => {}
                     GitStoreEvent::JobsUpdated
                     | GitStoreEvent::ConflictsUpdated
@@ -4493,7 +4501,26 @@ impl GitPanel {
             self.fill_co_authors(&mut message, cx);
         }
 
-        let task = if self.has_staged_changes() {
+        // Other repositories with staged changes, such as a submodule and its superproject,
+        // are committed with the same message. Amending only applies to the active one.
+        let other_staged_repositories = if options.amend {
+            Vec::new()
+        } else {
+            self.other_staged_repositories(cx)
+        };
+        let mut other_commits = Vec::new();
+        for repository in &other_staged_repositories {
+            let askpass = self.askpass_delegate("git commit", window, cx);
+            let message = SharedString::from(message.clone());
+            other_commits.push(repository.update(cx, |repository, cx| {
+                repository.commit(message, None, options, askpass, cx)
+            }));
+        }
+
+        let task = if !self.has_staged_changes() && !other_staged_repositories.is_empty() {
+            // Only the other repositories' staged files were picked for this commit.
+            Task::ready(Ok(()))
+        } else if self.has_staged_changes() {
             // Repository serializes all git operations, so we can just send a commit immediately
             let commit_task = active_repository.update(cx, |repo, cx| {
                 repo.commit(message.into(), None, options, askpass, cx)
@@ -4522,6 +4549,12 @@ impl GitPanel {
                 commit_task.await?
             })
         };
+        let task = cx.spawn(async move |_, _| {
+            for commit in other_commits {
+                commit.await??;
+            }
+            task.await
+        });
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
@@ -5661,6 +5694,214 @@ impl GitPanel {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    /// The project's repositories other than the active one that have changes, such as
+    /// submodules, in path order.
+    fn other_repositories_with_changes(&self, cx: &App) -> Vec<Entity<Repository>> {
+        let Some(active_repository) = self.active_repository.as_ref() else {
+            return Vec::new();
+        };
+        let mut repositories = self
+            .project
+            .read(cx)
+            .git_store()
+            .read(cx)
+            .repositories()
+            .values()
+            .filter(|repository| *repository != active_repository)
+            .filter(|repository| {
+                repository
+                    .read(cx)
+                    .cached_status()
+                    .any(|entry| entry.status.has_changes())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        repositories.sort_by(|left, right| {
+            left.read(cx)
+                .work_directory_abs_path
+                .cmp(&right.read(cx).work_directory_abs_path)
+        });
+        repositories
+    }
+
+    /// Other repositories whose staged changes the next commit includes.
+    fn other_staged_repositories(&self, cx: &App) -> Vec<Entity<Repository>> {
+        self.other_repositories_with_changes(cx)
+            .into_iter()
+            .filter(|repository| {
+                repository
+                    .read(cx)
+                    .cached_status()
+                    .any(|entry| entry.status.staging().has_staged())
+            })
+            .collect()
+    }
+
+    fn repository_title(repository: &Repository) -> String {
+        match repository.branch.as_ref() {
+            Some(branch) => format!("{} — {}", repository.display_name(), branch.name()),
+            None => repository.display_name().to_string(),
+        }
+    }
+
+    /// Names the active repository above its changes when other repositories have
+    /// changes listed below.
+    fn render_active_repository_title(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let active_repository = self.active_repository.as_ref()?;
+        if self.other_repositories_with_changes(cx).is_empty() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .px_2()
+                .py_1()
+                .gap_1p5()
+                .w_full()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    Icon::new(IconName::GitBranch)
+                        .size(IconSize::Small)
+                        .color(Color::Accent),
+                )
+                .child(
+                    Label::new(Self::repository_title(active_repository.read(cx)))
+                        .size(LabelSize::Small)
+                        .truncate(),
+                ),
+        )
+    }
+
+    /// The changes of the other repositories, one group per repository. Their files are
+    /// staged here and committed together with the active repository's; clicking a
+    /// group's title makes that repository the active one.
+    fn render_other_repositories(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let repositories = self.other_repositories_with_changes(cx);
+        if repositories.is_empty() {
+            return None;
+        }
+        let mut list = v_flex()
+            .id("other-repositories")
+            .w_full()
+            .max_h(rems(18.))
+            .overflow_y_scroll()
+            .border_t_1()
+            .border_color(cx.theme().colors().border);
+        for repository in repositories {
+            list = list.child(self.render_other_repository(repository, cx));
+        }
+        Some(list)
+    }
+
+    fn render_other_repository(
+        &self,
+        repository: Entity<Repository>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let repo = repository.read(cx);
+        let title = Self::repository_title(repo);
+        let group_id = repo.id.0 as usize;
+        let entries = repo
+            .cached_status()
+            .filter(|entry| entry.status.has_changes())
+            .collect::<Vec<_>>();
+        let header = h_flex()
+            .id("other-repository-title")
+            .px_2()
+            .py_1()
+            .gap_1p5()
+            .w_full()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+            .child(
+                Icon::new(IconName::GitBranch)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                Label::new(title)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .truncate(),
+            )
+            .tooltip(Tooltip::text("Make This the Active Repository"))
+            .on_click({
+                let repository = repository.clone();
+                move |_, _, cx| {
+                    repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+                }
+            });
+        let rows = entries.into_iter().enumerate().map(|(ix, entry)| {
+            let staging = entry.status.staging();
+            let checkbox_state = match staging {
+                StageStatus::Staged => ToggleState::Selected,
+                StageStatus::Unstaged => ToggleState::Unselected,
+                StageStatus::PartiallyStaged => ToggleState::Indeterminate,
+            };
+            h_flex()
+                .px_2()
+                .gap_1p5()
+                .w_full()
+                .child(
+                    Checkbox::new(("other-repository-stage", ix), checkbox_state)
+                        .fill()
+                        .elevation(ElevationIndex::Surface)
+                        .on_click({
+                            let repository = repository.clone();
+                            let repo_path = entry.repo_path.clone();
+                            move |_, _, cx| {
+                                let task = repository.update(cx, |repository, cx| {
+                                    if staging.is_fully_staged() {
+                                        repository.unstage_entries(vec![repo_path.clone()], cx)
+                                    } else {
+                                        repository.stage_entries(vec![repo_path.clone()], cx)
+                                    }
+                                });
+                                task.detach_and_log_err(cx);
+                            }
+                        }),
+                )
+                .child(git_status_icon(entry.status))
+                .child(
+                    div()
+                        .id(("other-repository-file", ix))
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .child(
+                            Label::new(entry.repo_path.as_unix_str().to_string())
+                                .size(LabelSize::Small)
+                                .truncate(),
+                        )
+                        .on_click({
+                            let repository = repository.clone();
+                            let repo_path = entry.repo_path.clone();
+                            let workspace = self.workspace.clone();
+                            move |_, window, cx| {
+                                let Some(project_path) = repository
+                                    .read(cx)
+                                    .repo_path_to_project_path(&repo_path, cx)
+                                else {
+                                    return;
+                                };
+                                workspace
+                                    .update(cx, |workspace, cx| {
+                                        workspace
+                                            .open_path(project_path, None, true, window, cx)
+                                            .detach_and_log_err(cx);
+                                    })
+                                    .log_err();
+                            }
+                        }),
+                )
+        });
+        v_flex()
+            .id(("other-repository", group_id))
+            .w_full()
+            .child(header)
+            .children(rows)
     }
 
     fn render_pending_operation_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -7499,7 +7740,11 @@ impl GitPanel {
             (false, "Generating commit message...")
         } else if self.has_unstaged_conflicts() {
             (false, "You must resolve conflicts before committing")
-        } else if !self.has_staged_changes() && !self.has_tracked_changes() && !self.amend_pending {
+        } else if !self.has_staged_changes()
+            && !self.has_tracked_changes()
+            && !self.amend_pending
+            && self.other_staged_repositories(cx).is_empty()
+        {
             (false, "No changes to commit")
         } else if self.pending_commit.is_some() {
             (false, "Commit in progress")
@@ -7508,11 +7753,11 @@ impl GitPanel {
         } else if !self.has_write_access(cx) {
             (false, "You do not have write access to this project")
         } else {
-            (true, self.commit_button_title())
+            (true, self.commit_button_title(cx))
         }
     }
 
-    pub fn commit_button_title(&self) -> &'static str {
+    pub fn commit_button_title(&self, cx: &App) -> &'static str {
         if self.amend_pending {
             if self.has_staged_changes() {
                 "Amend"
@@ -7521,7 +7766,7 @@ impl GitPanel {
             } else {
                 "Amend"
             }
-        } else if self.has_staged_changes() {
+        } else if self.has_staged_changes() || !self.other_staged_repositories(cx).is_empty() {
             "Commit"
         } else {
             "Commit Tracked"
@@ -7999,7 +8244,7 @@ impl GitPanel {
 
     fn render_commit_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (can_commit, tooltip) = self.configure_commit_button(cx);
-        let title = self.commit_button_title();
+        let title = self.commit_button_title(cx);
         let commit_tooltip_focus_handle = self.commit_editor.focus_handle(cx);
         let options = self.commit_options();
         let amend = options.amend;
@@ -9263,7 +9508,11 @@ impl GitPanel {
                         .when(is_tree_view, |list| {
                             list.with_decoration(
                                 ui::indent_guides(px(TREE_INDENT), IndentGuideColors::panel(cx))
-                                    .with_left_offset(INDENT_GUIDE_LEFT_OFFSET)
+                                    .with_left_offset(if show_checkbox {
+                                        INDENT_GUIDE_LEFT_OFFSET + CHECKBOX_COLUMN_WIDTH
+                                    } else {
+                                        INDENT_GUIDE_LEFT_OFFSET
+                                    })
                                     .with_compute_indents_fn(
                                         cx.entity(),
                                         |this, range, _window, _cx| {
@@ -9337,6 +9586,48 @@ impl GitPanel {
             .copied()
             .unwrap_or_default();
 
+        let checkbox = if section_is_empty {
+            gpui::Empty.into_any_element()
+        } else {
+            let checkbox = Checkbox::new(checkbox_id, toggle_state)
+                .disabled(!has_write_access || all_conflicts_resolved)
+                .fill()
+                .elevation(ElevationIndex::Surface)
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if !has_write_access || all_conflicts_resolved {
+                        return;
+                    }
+
+                    checkbox_weak
+                        .update(cx, |this, cx| {
+                            this.toggle_staged_for_entry(
+                                &GitListEntry::Header(GitHeaderEntry { header: section }),
+                                stage_intent,
+                                window,
+                                cx,
+                            );
+                        })
+                        .ok();
+                });
+            let tooltip_label = if all_conflicts_resolved {
+                Some("All conflicts marked as resolved")
+            } else {
+                match stage_intent {
+                    StageIntent::Stage => Some("Stage All"),
+                    StageIntent::Unstage => Some("Unstage All"),
+                    StageIntent::Toggle => None,
+                }
+            };
+            if let Some(label) = tooltip_label {
+                checkbox
+                    .tooltip(move |_window, cx| Tooltip::simple(label, cx))
+                    .into_any_element()
+            } else {
+                checkbox.into_any_element()
+            }
+        };
+
         h_flex()
             .id(id)
             .group(group_name)
@@ -9354,6 +9645,7 @@ impl GitPanel {
                 h_flex()
                     .flex_1()
                     .gap_1()
+                    .child(checkbox)
                     .child(
                         Icon::new(if is_collapsed {
                             IconName::ChevronRight
@@ -9371,47 +9663,6 @@ impl GitPanel {
             )
             .when(file_count > 0, |this| {
                 this.child(Chip::new(file_count.to_string()).label_color(Color::Muted))
-            })
-            .child(if section_is_empty {
-                gpui::Empty.into_any_element()
-            } else {
-                let checkbox = Checkbox::new(checkbox_id, toggle_state)
-                    .disabled(!has_write_access || all_conflicts_resolved)
-                    .fill()
-                    .elevation(ElevationIndex::Surface)
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        if !has_write_access || all_conflicts_resolved {
-                            return;
-                        }
-
-                        checkbox_weak
-                            .update(cx, |this, cx| {
-                                this.toggle_staged_for_entry(
-                                    &GitListEntry::Header(GitHeaderEntry { header: section }),
-                                    stage_intent,
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .ok();
-                    });
-                let tooltip_label = if all_conflicts_resolved {
-                    Some("All conflicts marked as resolved")
-                } else {
-                    match stage_intent {
-                        StageIntent::Stage => Some("Stage All"),
-                        StageIntent::Unstage => Some("Unstage All"),
-                        StageIntent::Toggle => None,
-                    }
-                };
-                if let Some(label) = tooltip_label {
-                    checkbox
-                        .tooltip(move |_window, cx| Tooltip::simple(label, cx))
-                        .into_any_element()
-                } else {
-                    checkbox.into_any_element()
-                }
             })
             .on_click(move |_, window, cx| {
                 weak.update(cx, |this, cx| {
@@ -9795,11 +10046,70 @@ impl GitPanel {
         let dragged_icon = file_icon.clone();
         let dragged_filename: SharedString = display_name.clone().into();
 
+        let checkbox = show_checkbox.then(|| {
+            div()
+                .id(checkbox_wrapper_id)
+                .flex_none()
+                .occlude()
+                .cursor_pointer()
+                .child(
+                    Checkbox::new(checkbox_id, toggle_state)
+                        .fill()
+                        .elevation(ElevationIndex::Surface)
+                        .disabled(!has_write_access || resolved_conflict)
+                        .on_click_ext({
+                            let entry = entry.clone();
+                            let this = cx.weak_entity();
+                            move |_, click, window, cx| {
+                                this.update(cx, |this, cx| {
+                                    if !has_write_access || resolved_conflict {
+                                        return;
+                                    }
+                                    if click.modifiers().shift {
+                                        this.stage_bulk(
+                                            ix,
+                                            stage_intent != StageIntent::Unstage,
+                                            cx,
+                                        );
+                                    } else {
+                                        let list_entry =
+                                            if GitPanelSettings::get_global(cx).tree_view {
+                                                GitListEntry::TreeStatus(GitTreeStatusEntry {
+                                                    entry: entry.clone(),
+                                                    depth,
+                                                })
+                                            } else {
+                                                GitListEntry::Status(entry.clone())
+                                            };
+                                        this.toggle_staged_for_entry(
+                                            &list_entry,
+                                            stage_intent,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    cx.stop_propagation();
+                                })
+                                .ok();
+                            }
+                        })
+                        .tooltip(move |_window, cx| {
+                            if resolved_conflict {
+                                Tooltip::simple("Conflict marked as resolved", cx)
+                            } else {
+                                let action = stage_intent.label(|| stage_status);
+                                Tooltip::for_action(action, &ToggleStaged, cx)
+                            }
+                        }),
+                )
+        });
+
         let folder_indicator = settings.folder_indicator;
         let name_row = h_flex()
             .min_w_0()
             .flex_1()
             .gap_1()
+            .children(checkbox)
             .when(settings.file_icons, |this| {
                 let icon = file_icon
                     .map(Icon::from_path)
@@ -9881,66 +10191,6 @@ impl GitPanel {
                         stat.deleted as usize,
                     ))
                 })
-            })
-            .when(show_checkbox, |this| {
-                this.child(
-                    div()
-                        .id(checkbox_wrapper_id)
-                        .flex_none()
-                        .occlude()
-                        .cursor_pointer()
-                        .child(
-                            Checkbox::new(checkbox_id, toggle_state)
-                                .fill()
-                                .elevation(ElevationIndex::Surface)
-                                .disabled(!has_write_access || resolved_conflict)
-                                .on_click_ext({
-                                    let entry = entry.clone();
-                                    let this = cx.weak_entity();
-                                    move |_, click, window, cx| {
-                                        this.update(cx, |this, cx| {
-                                            if !has_write_access || resolved_conflict {
-                                                return;
-                                            }
-                                            if click.modifiers().shift {
-                                                this.stage_bulk(
-                                                    ix,
-                                                    stage_intent != StageIntent::Unstage,
-                                                    cx,
-                                                );
-                                            } else {
-                                                let list_entry = if GitPanelSettings::get_global(cx)
-                                                    .tree_view
-                                                {
-                                                    GitListEntry::TreeStatus(GitTreeStatusEntry {
-                                                        entry: entry.clone(),
-                                                        depth,
-                                                    })
-                                                } else {
-                                                    GitListEntry::Status(entry.clone())
-                                                };
-                                                this.toggle_staged_for_entry(
-                                                    &list_entry,
-                                                    stage_intent,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                            cx.stop_propagation();
-                                        })
-                                        .ok();
-                                    }
-                                })
-                                .tooltip(move |_window, cx| {
-                                    if resolved_conflict {
-                                        Tooltip::simple("Conflict marked as resolved", cx)
-                                    } else {
-                                        let action = stage_intent.label(|| stage_status);
-                                        Tooltip::for_action(action, &ToggleStaged, cx)
-                                    }
-                                }),
-                        ),
-                )
             })
             .when_some(dragged_selection, |this, dragged_selection| {
                 this.on_drag(dragged_selection, move |selection, click_offset, _, cx| {
@@ -10064,10 +10314,52 @@ impl GitPanel {
             StageStatus::PartiallyStaged => ToggleState::Indeterminate,
         });
 
+        let checkbox = show_checkbox.then(|| {
+            div()
+                .id(checkbox_wrapper_id)
+                .flex_none()
+                .occlude()
+                .cursor_pointer()
+                .child(
+                    Checkbox::new(checkbox_id, toggle_state)
+                        .disabled(!has_write_access || resolved_conflict)
+                        .fill()
+                        .elevation(ElevationIndex::Surface)
+                        .on_click({
+                            let entry = entry.clone();
+                            let this = cx.weak_entity();
+                            move |_, window, cx| {
+                                this.update(cx, |this, cx| {
+                                    if !has_write_access || resolved_conflict {
+                                        return;
+                                    }
+                                    this.toggle_staged_for_entry(
+                                        &GitListEntry::Directory(entry.clone()),
+                                        stage_intent,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                })
+                                .ok();
+                            }
+                        })
+                        .tooltip(move |_window, cx| {
+                            if resolved_conflict {
+                                Tooltip::simple("Conflicts marked as resolved", cx)
+                            } else {
+                                let action = stage_intent.label(|| stage_status);
+                                Tooltip::simple(format!("{action} Folder"), cx)
+                            }
+                        }),
+                )
+        });
+
         let name_row = h_flex()
             .min_w_0()
             .gap_1()
             .pl(px(entry.depth as f32 * TREE_INDENT))
+            .children(checkbox)
             .child(h_flex().flex_none().gap_0p5().children({
                 let render_indicator = |themed: Option<SharedString>, fallback: IconName| {
                     themed
@@ -10111,48 +10403,6 @@ impl GitPanel {
             .hover(|s| s.bg(hover_bg))
             .active(|s| s.bg(active_bg))
             .child(name_row)
-            .when(show_checkbox, |this| {
-                this.child(
-                    div()
-                        .id(checkbox_wrapper_id)
-                        .flex_none()
-                        .occlude()
-                        .cursor_pointer()
-                        .child(
-                            Checkbox::new(checkbox_id, toggle_state)
-                                .disabled(!has_write_access || resolved_conflict)
-                                .fill()
-                                .elevation(ElevationIndex::Surface)
-                                .on_click({
-                                    let entry = entry.clone();
-                                    let this = cx.weak_entity();
-                                    move |_, window, cx| {
-                                        this.update(cx, |this, cx| {
-                                            if !has_write_access || resolved_conflict {
-                                                return;
-                                            }
-                                            this.toggle_staged_for_entry(
-                                                &GitListEntry::Directory(entry.clone()),
-                                                stage_intent,
-                                                window,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        })
-                                        .ok();
-                                    }
-                                })
-                                .tooltip(move |_window, cx| {
-                                    if resolved_conflict {
-                                        Tooltip::simple("Conflicts marked as resolved", cx)
-                                    } else {
-                                        let action = stage_intent.label(|| stage_status);
-                                        Tooltip::simple(format!("{action} Folder"), cx)
-                                    }
-                                }),
-                        ),
-                )
-            })
             .on_click({
                 let key = entry.key.clone();
                 cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -10619,6 +10869,7 @@ impl Render for GitPanel {
                     .map(|this| match self.active_tab {
                         GitPanelTab::Changes => this
                             .children(self.render_changes_header(window, cx))
+                            .children(self.render_active_repository_title(cx))
                             .when(!self.commit_editor_layout.is_expanded(), |this| {
                                 this.map(|this| {
                                     if let Some(repo) = self.active_repository.clone()
@@ -10643,6 +10894,9 @@ impl Render for GitPanel {
                                         .key_context(self.list_dispatch_context(cx))
                                         .track_focus(&self.list_focus_handle),
                                 )
+                            })
+                            .when(!self.commit_editor_layout.is_expanded(), |this| {
+                                this.children(self.render_other_repositories(cx))
                             })
                             .children(self.render_pending_operation_banner(cx))
                             .children(self.render_footer(window, cx))

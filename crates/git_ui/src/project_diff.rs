@@ -195,8 +195,12 @@ impl ProjectDiff {
         cx: &mut Context<Self>,
     ) -> Self {
         let git_store = project.read(cx).git_store().clone();
-        let branch_diff =
-            cx.new(|cx| diff_buffer_list::DiffBufferList::new(DiffBase::Head, git_store, None, cx));
+        // The uncommitted changes of every repository, grouped by repository, whichever
+        // repository is active.
+        let branch_diff = cx.new(|cx| {
+            diff_buffer_list::DiffBufferList::new(DiffBase::Head, git_store, None, cx)
+                .with_all_repositories()
+        });
         Self::new_impl(branch_diff, project, workspace, window, cx)
     }
 
@@ -575,6 +579,7 @@ impl SerializableItem for ProjectDiff {
                 let git_store = project.read(cx).git_store().clone();
                 let branch_diff = cx.new(|cx| {
                     diff_buffer_list::DiffBufferList::new(DiffBase::Head, git_store, None, cx)
+                        .with_all_repositories()
                 });
                 let workspace = workspace.upgrade().context("workspace gone")?;
                 anyhow::Ok(
@@ -1324,7 +1329,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_deploy_at_respects_active_repository_selection(cx: &mut TestAppContext) {
+    async fn test_project_diff_lists_every_repository_whichever_is_active(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
@@ -1392,8 +1397,9 @@ mod tests {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
         });
         let paths_a = diff_item.read_with(cx, |diff, cx| diff.excerpt_paths(cx));
-        assert_eq!(paths_a.len(), 1);
+        assert_eq!(paths_a.len(), 2);
         assert_eq!(*paths_a[0], *"a.txt");
+        assert_eq!(*paths_a[1], *"b.txt");
 
         // Switch the explicit active repository to project B and re-run the diff action.
         workspace.update(cx, |workspace, cx| {
@@ -1414,8 +1420,9 @@ mod tests {
         assert_eq!(diff_item.entity_id(), same_diff_item.entity_id());
 
         let paths_b = diff_item.read_with(cx, |diff, cx| diff.excerpt_paths(cx));
-        assert_eq!(paths_b.len(), 1);
-        assert_eq!(*paths_b[0], *"b.txt");
+        assert_eq!(paths_b.len(), 2);
+        assert_eq!(*paths_b[0], *"a.txt");
+        assert_eq!(*paths_b[1], *"b.txt");
 
         let active_repository_path = project.read_with(cx, |project, cx| {
             project

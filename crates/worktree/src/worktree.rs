@@ -6368,6 +6368,28 @@ impl BackgroundScanner {
         let scan_id = state.snapshot.scan_id;
         let mut affected_repo_roots = Vec::new();
         for dot_git_dir in dot_git_paths {
+            // A submodule keeps its git directory under the superproject's, in
+            // `modules/<name>`. A commit or checkout in the submodule changes the
+            // superproject's status of the submodule without touching any of the
+            // superproject's own files, so the superproject is rescanned too.
+            if is_submodule_git_dir(&dot_git_dir) {
+                let superproject_ids = state
+                    .snapshot
+                    .git_repositories
+                    .iter()
+                    .filter(|(_, repo)| {
+                        dot_git_dir.starts_with(repo.repository_dir_abs_path.join("modules"))
+                    })
+                    .map(|(&work_directory_id, _)| work_directory_id)
+                    .collect::<Vec<_>>();
+                for work_directory_id in superproject_ids {
+                    state
+                        .snapshot
+                        .git_repositories
+                        .update(&work_directory_id, |entry| entry.git_dir_scan_id = scan_id);
+                }
+            }
+
             // Several repositories can share a git directory: a linked worktree's
             // commondir is the main checkout's `.git`, so a ref update there must
             // refresh every repository that reads from it.

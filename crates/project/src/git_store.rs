@@ -9697,6 +9697,18 @@ impl Repository {
         )
     }
 
+    /// The commit `revision` records for the submodule at `path`, if it has one.
+    pub fn submodule_commit(
+        &mut self,
+        path: RepoPath,
+        revision: String,
+    ) -> oneshot::Receiver<Result<Option<String>>> {
+        self.send_job("submodule_commit", None, move |repo, _cx| async move {
+            let state = local_repository_state(repo, "Reading a submodule's commit")?;
+            state.backend.submodule_commit(path, revision).await
+        })
+    }
+
     pub fn head_sha(&mut self) -> oneshot::Receiver<Result<Option<String>>> {
         let id = self.id;
         self.send_job("head_sha", None, move |repo, _cx| async move {

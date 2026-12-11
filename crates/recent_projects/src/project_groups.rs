@@ -14,6 +14,7 @@ const PROJECT_GROUPS_KEY: &str = "project_groups";
 static NO_PROJECT_GROUPS: ProjectGroups = ProjectGroups {
     groups: Vec::new(),
     next_id: 0,
+    names: Vec::new(),
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,11 +84,21 @@ pub(crate) struct Group {
     pub projects: Vec<GroupedProject>,
 }
 
+/// A name the user gave a project, shown instead of its folder names.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ProjectName {
+    pub project: GroupedProject,
+    pub name: String,
+}
+
 /// The user's folder tree for the recent projects picker, shared by all windows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ProjectGroups {
     groups: Vec<Group>,
     next_id: u64,
+    /// Kept apart from the groups, so a project keeps its name in and out of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    names: Vec<ProjectName>,
 }
 
 impl Global for ProjectGroups {}
@@ -220,6 +231,33 @@ impl ProjectGroups {
         self.remove_project(&project.key());
         if let Some(group) = self.group_mut(group) {
             group.projects.push(project);
+        }
+    }
+
+    pub fn project_name(&self, key: &ProjectGroupKey) -> Option<&str> {
+        self.names
+            .iter()
+            .find(|entry| entry.project.matches(key))
+            .map(|entry| entry.name.as_str())
+    }
+
+    /// The user's name of the project, or its folder names.
+    pub fn project_label(&self, project: &GroupedProject) -> String {
+        self.project_name(&project.key())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| project.display_name())
+    }
+
+    /// An empty name restores the folder names.
+    pub fn rename_project(&mut self, project: GroupedProject, name: &str) {
+        let key = project.key();
+        self.names.retain(|entry| !entry.project.matches(&key));
+        let name = name.trim();
+        if !name.is_empty() {
+            self.names.push(ProjectName {
+                project,
+                name: name.to_string(),
+            });
         }
     }
 
@@ -505,6 +543,40 @@ mod tests {
             groups.group(id).map(|group| group.name.as_str()),
             Some("Work")
         );
+    }
+
+    #[test]
+    fn renames_a_project_and_restores_its_folder_name() {
+        let mut groups = ProjectGroups::default();
+        let api = project("/code/interserviceapi");
+        assert_eq!(groups.project_label(&api), "interserviceapi");
+
+        groups.rename_project(api.clone(), "  Auth API ");
+        groups.rename_project(api.clone(), "IAM Auth API");
+        assert_eq!(groups.project_name(&api.key()), Some("IAM Auth API"));
+        assert_eq!(groups.project_label(&api), "IAM Auth API");
+
+        let group = groups.create_group("Auth", None);
+        groups.move_project(api.clone(), group);
+        assert_eq!(
+            groups.project_label(&api),
+            "IAM Auth API",
+            "the name does not depend on the group"
+        );
+
+        let restored: ProjectGroups =
+            serde_json::from_str(&serde_json::to_string(&groups).unwrap()).unwrap();
+        assert_eq!(restored, groups);
+
+        groups.rename_project(api.clone(), " ");
+        assert_eq!(groups.project_name(&api.key()), None);
+        assert_eq!(groups.project_label(&api), "interserviceapi");
+    }
+
+    #[test]
+    fn groups_saved_before_project_names_still_load() {
+        let groups: ProjectGroups = serde_json::from_str(r#"{"groups":[],"next_id":0}"#).unwrap();
+        assert_eq!(groups, ProjectGroups::default());
     }
 
     #[test]

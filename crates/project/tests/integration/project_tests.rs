@@ -22727,6 +22727,73 @@ async fn test_rescan_with_gitignore(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_submodule_git_changes_rescan_the_superproject(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            ".git": {
+                "modules": {
+                    "sub": {
+                        // For is_git_dir
+                        "HEAD": "",
+                        "config": "",
+                    }
+                }
+            },
+            "a.txt": "A",
+            "sub": {
+                ".git": "gitdir: ../.git/modules/sub\n",
+                "b.txt": "B",
+            }
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.run_until_parked();
+    let superproject = project.read_with(cx, |project, cx| {
+        project
+            .repositories(cx)
+            .values()
+            .find(|repo| {
+                repo.read(cx).work_directory_abs_path.as_ref() == Path::new(path!("/project"))
+            })
+            .cloned()
+            .expect("the superproject is a repository")
+    });
+    let status = |cx: &mut gpui::TestAppContext| {
+        superproject.read_with(cx, |repo, _| {
+            repo.status_for_path(&repo_path("a.txt"))
+                .map(|entry| entry.status)
+        })
+    };
+    assert_eq!(status(cx), Some(FileStatus::Untracked));
+
+    // A commit in the submodule only writes to `.git/modules/sub`, yet it changes what
+    // `git status` of the superproject reports. Simulate that with a superproject state
+    // change that emits no event of its own.
+    fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+        state
+            .head_contents
+            .insert(repo_path("a.txt"), b"old".to_vec());
+        state
+            .index_contents
+            .insert(repo_path("a.txt"), b"old".to_vec());
+    })
+    .unwrap();
+    fs.with_git_state(path!("/project/sub/.git").as_ref(), true, |_| {})
+        .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(status(cx), Some(StatusCode::Modified.worktree()));
+}
+
+#[gpui::test]
 async fn test_git_worktrees_and_submodules(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
