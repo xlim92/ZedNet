@@ -112,6 +112,18 @@
       "semantic_tokens": "combined"
     }
   },
+  // Roslyn: обычный сборщик мусора вместо серверного (тот держит по куче на каждое ядро),
+  // а рабочие процессы MSBuild завершаются сразу после загрузки проектов
+  "lsp": {
+    "roslyn": {
+      "binary": {
+        "env": {
+          "DOTNET_gcServer": "0",
+          "MSBUILDDISABLENODEREUSE": "1"
+        }
+      }
+    }
+  },
   "theme": {
     "mode": "system",
     "light": "Ayu Light",

@@ -2877,6 +2877,17 @@
     //         }
     //     }
     // }
+    //
+    // C# (Roslyn) background analysis starts in Power Save: compiler errors in open files,
+    // analyzer warnings only in builds. The language server menu in the status bar switches it.
+    "roslyn": {
+      "settings": {
+        "csharp|background_analysis": {
+          "dotnet_analyzer_diagnostics_scope": "none",
+          "dotnet_compiler_diagnostics_scope": "openFiles",
+        },
+      },
+    },
   },
   // DAP Specific settings.
   "dap": {

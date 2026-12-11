@@ -7,8 +7,8 @@
       "name": "Visual Studio Dark (Rider)",
       "appearance": "dark",
       "style": {
-        "border": "#26282c",
-        "border.variant": "#26282c",
+        "border": "#43454a",
+        "border.variant": "#2f3136",
         "border.focused": "#467ff2",
         "border.selected": "#3474f0",
         "border.transparent": "#00000000",

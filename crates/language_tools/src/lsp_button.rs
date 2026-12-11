@@ -410,7 +410,7 @@ impl LanguageServerState {
                     let can_stop = submenu_server_info.can_stop();
                     let process_memory_cache = process_memory_cache.clone();
 
-                    move |menu, _window, _cx| {
+                    move |menu, _window, cx| {
                         let mut submenu = menu;
 
                         if let Some(ref message) = message {
@@ -596,6 +596,26 @@ impl LanguageServerState {
                                     })
                                     .ok();
                             });
+                        }
+
+                        if submenu_server_name.0.as_ref() == ROSLYN_SERVER_NAME {
+                            let current_level = RoslynAnalysisLevel::from_settings(
+                                ProjectSettings::get_global(cx)
+                                    .lsp
+                                    .get(&submenu_server_name)
+                                    .and_then(|settings| settings.settings.as_ref()),
+                            );
+                            submenu = submenu.separator().header("Background Analysis");
+                            for level in RoslynAnalysisLevel::ALL {
+                                let workspace = workspace.clone();
+                                submenu = submenu.toggleable_entry(
+                                    level.label(),
+                                    current_level == Some(level),
+                                    IconPosition::Start,
+                                    None,
+                                    move |_window, cx| level.save(&workspace, cx),
+                                );
+                            }
                         }
 
                         submenu = submenu.separator().custom_row({
@@ -1476,6 +1496,89 @@ impl Render for LspButton {
     }
 }
 
+const ROSLYN_SERVER_NAME: &str = "roslyn";
+const ROSLYN_BACKGROUND_ANALYSIS: &str = "csharp|background_analysis";
+const ROSLYN_ANALYZER_SCOPE: &str = "dotnet_analyzer_diagnostics_scope";
+const ROSLYN_COMPILER_SCOPE: &str = "dotnet_compiler_diagnostics_scope";
+
+/// How much of the solution Roslyn analyzes in the background, like Rider's
+/// Power Save Mode and Solution-Wide Analysis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoslynAnalysisLevel {
+    /// Compiler errors in open files; analyzer warnings only show up in builds.
+    PowerSave,
+    OpenFiles,
+    FullSolution,
+}
+
+impl RoslynAnalysisLevel {
+    const ALL: [Self; 3] = [Self::PowerSave, Self::OpenFiles, Self::FullSolution];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::PowerSave => "Power Save",
+            Self::OpenFiles => "Open Files",
+            Self::FullSolution => "Full Solution",
+        }
+    }
+
+    /// Background scopes of analyzer and compiler diagnostics.
+    fn scopes(self) -> [&'static str; 2] {
+        match self {
+            Self::PowerSave => ["none", "openFiles"],
+            Self::OpenFiles => ["openFiles", "openFiles"],
+            Self::FullSolution => ["fullSolution", "fullSolution"],
+        }
+    }
+
+    fn from_settings(settings: Option<&serde_json::Value>) -> Option<Self> {
+        let analysis = settings?.get(ROSLYN_BACKGROUND_ANALYSIS)?;
+        let scopes = [ROSLYN_ANALYZER_SCOPE, ROSLYN_COMPILER_SCOPE]
+            .map(|key| analysis.get(key).and_then(serde_json::Value::as_str));
+        Self::ALL
+            .into_iter()
+            .find(|level| level.scopes().map(Some) == scopes)
+    }
+
+    fn write_to(self, settings: &mut serde_json::Value) {
+        if !settings.is_object() {
+            *settings = serde_json::json!({});
+        }
+        let Some(settings) = settings.as_object_mut() else {
+            return;
+        };
+        let analysis = settings
+            .entry(ROSLYN_BACKGROUND_ANALYSIS)
+            .or_insert_with(|| serde_json::json!({}));
+        if !analysis.is_object() {
+            *analysis = serde_json::json!({});
+        }
+        let Some(analysis) = analysis.as_object_mut() else {
+            return;
+        };
+        let [analyzers, compiler] = self.scopes();
+        analysis.insert(ROSLYN_ANALYZER_SCOPE.to_string(), analyzers.into());
+        analysis.insert(ROSLYN_COMPILER_SCOPE.to_string(), compiler.into());
+    }
+
+    /// Roslyn re-reads its configuration when settings change, so no restart is needed.
+    fn save(self, workspace: &WeakEntity<Workspace>, cx: &mut App) {
+        let Some(workspace) = workspace.upgrade() else {
+            return;
+        };
+        let fs = workspace.read(cx).app_state().fs.clone();
+        settings::update_settings_file(fs, cx, move |settings, _| {
+            let roslyn = settings
+                .project
+                .lsp
+                .0
+                .entry(ROSLYN_SERVER_NAME.into())
+                .or_default();
+            self.write_to(roslyn.settings.get_or_insert_with(|| serde_json::json!({})));
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1695,6 +1798,57 @@ mod tests {
         assert_eq!(
             tooltip_for_server_binary(&flagged_node_server, PathStyle::Unix),
             "/zed/languages/eslint/server.js (node)"
+        );
+    }
+
+    #[test]
+    fn roslyn_analysis_level_round_trips_through_settings() {
+        for level in RoslynAnalysisLevel::ALL {
+            let mut settings = serde_json::json!({
+                "csharp|code_lens": { "dotnet_enable_references_code_lens": false },
+            });
+            level.write_to(&mut settings);
+            assert_eq!(
+                RoslynAnalysisLevel::from_settings(Some(&settings)),
+                Some(level)
+            );
+            assert_eq!(
+                settings["csharp|code_lens"]["dotnet_enable_references_code_lens"], false,
+                "other Roslyn settings are kept"
+            );
+        }
+
+        let mut not_an_object = serde_json::json!("full");
+        RoslynAnalysisLevel::FullSolution.write_to(&mut not_an_object);
+        assert_eq!(
+            RoslynAnalysisLevel::from_settings(Some(&not_an_object)),
+            Some(RoslynAnalysisLevel::FullSolution)
+        );
+    }
+
+    #[test]
+    fn roslyn_analysis_level_is_unknown_for_custom_scopes() {
+        assert_eq!(RoslynAnalysisLevel::from_settings(None), None);
+        let custom = serde_json::json!({
+            "csharp|background_analysis": {
+                "dotnet_analyzer_diagnostics_scope": "fullSolution",
+                "dotnet_compiler_diagnostics_scope": "openFiles",
+            },
+        });
+        assert_eq!(RoslynAnalysisLevel::from_settings(Some(&custom)), None);
+    }
+
+    #[test]
+    fn roslyn_starts_in_power_save() {
+        use settings::RootUserSettings as _;
+
+        let defaults =
+            settings::SettingsContent::parse_json_with_comments(&settings::default_settings())
+                .expect("default settings parse");
+        let roslyn = defaults.project.lsp.0.get(ROSLYN_SERVER_NAME);
+        assert_eq!(
+            RoslynAnalysisLevel::from_settings(roslyn.and_then(|roslyn| roslyn.settings.as_ref())),
+            Some(RoslynAnalysisLevel::PowerSave)
         );
     }
 }
