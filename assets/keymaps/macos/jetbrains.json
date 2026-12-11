@@ -38,6 +38,7 @@
       "shift-enter": "editor::NewlineBelow",
       "cmd--": "editor::Fold",
       "cmd-+": "editor::UnfoldLines",
+      "cmd-shift-c": "editor::CopyPath",
       "alt-shift-g": "editor::SplitSelectionIntoLines",
       "ctrl-g": ["editor::SelectNext", { "replace_newest": false }],
       "ctrl-shift-g": "editor::UndoSelection",
@@ -60,6 +61,7 @@
       "cmd-alt-shift-b": "editor::GoToTypeDefinitionSplit",
       "f2": "editor::GoToDiagnostic",
       "shift-f2": "editor::GoToPreviousDiagnostic",
+      "cmd-f2": "run_configuration::Stop",
       "ctrl-alt-shift-down": "editor::GoToHunk",
       "ctrl-alt-shift-up": "editor::GoToPreviousHunk",
       "cmd-home": "editor::MoveToBeginning",
@@ -132,32 +134,38 @@
       "ctrl-alt-r": "task::Spawn",
       "shift-f10": "task::Spawn",
       "cmd-f5": "task::Rerun",
+      "cmd-f9": "dotnet::BuildSolution",
+      "ctrl-r": "run_configuration::Run",
+      "cmd-f2": "run_configuration::Stop",
       "cmd-e": "file_finder::Toggle",
       "cmd-k": "git_panel::FocusEditor",
       "cmd-shift-o": "file_finder::Toggle",
       "cmd-shift-n": "file_finder::Toggle",
       "cmd-n": "project_symbols::Toggle",
       "cmd-shift-a": "command_palette::Toggle",
-      "shift shift": "command_palette::Toggle",
+      "cmd-t": "search_everywhere::Toggle",
+      "shift shift": "search_everywhere::Toggle",
       "cmd-alt-o": "project_symbols::Toggle", // JetBrains: Go to Symbol
       "cmd-o": "project_symbols::Toggle", // JetBrains: Go to Class
-      "cmd-1": "project_panel::ToggleFocus",
+      "cmd-1": "solution_explorer::ToggleFocus",
       "cmd-5": "debug_panel::ToggleFocus",
       "cmd-6": "diagnostics::Deploy",
       "cmd-7": "outline_panel::ToggleFocus",
+      "cmd-shift-7": "nuget::ToggleFocus",
+      "cmd-8": "test_explorer::ToggleFocus",
     },
   },
   {
     "context": "Pane", // this is to override the default Pane mappings to switch tabs
     "bindings": {
-      "cmd-1": "project_panel::ToggleFocus",
+      "cmd-1": "solution_explorer::ToggleFocus",
       "cmd-2": null, // Bookmarks (left dock)
       "cmd-3": null, // Find Panel (bottom dock)
       "cmd-4": null, // Run Panel (bottom dock)
       "cmd-5": "debug_panel::ToggleFocus",
       "cmd-6": "diagnostics::Deploy",
       "cmd-7": "outline_panel::ToggleFocus",
-      "cmd-8": null, // Services (bottom dock)
+      "cmd-8": "test_explorer::ToggleFocus",
       "cmd-9": null, // Git History (bottom dock)
       "cmd-0": "git_panel::ToggleFocus",
     },
@@ -188,8 +196,10 @@
       "delete": ["project_panel::Trash", { "skip_prompt": false }],
       "shift-delete": ["project_panel::Delete", { "skip_prompt": false }],
       "shift-f6": "project_panel::Rename",
+      "cmd-shift-c": "workspace::CopyPath",
     },
   },
+  { "context": "OutlinePanel && not_editing", "bindings": { "cmd-shift-c": "workspace::CopyPath" } },
   {
     "context": "Terminal",
     "bindings": {
@@ -203,9 +213,18 @@
   },
   { "context": "GitPanel", "bindings": { "cmd-0": "workspace::CloseActiveDock" } },
   { "context": "ProjectPanel", "bindings": { "cmd-1": "workspace::CloseActiveDock" } },
+  {
+    "context": "SolutionExplorer",
+    "bindings": {
+      "cmd-1": "workspace::CloseActiveDock",
+      "cmd-shift-c": "workspace::CopyPath",
+    },
+  },
   { "context": "DebugPanel", "bindings": { "cmd-5": "workspace::CloseActiveDock" } },
   { "context": "Diagnostics > Editor", "bindings": { "cmd-6": "pane::CloseActiveItem" } },
   { "context": "OutlinePanel", "bindings": { "cmd-7": "workspace::CloseActiveDock" } },
+  { "context": "NuGetPanel", "bindings": { "cmd-shift-7": "workspace::CloseActiveDock" } },
+  { "context": "TestExplorer", "bindings": { "cmd-8": "workspace::CloseActiveDock" } },
   {
     // `cmd-alt-l` is bound to `editor::Format` (jetbrains "Reformat Code") in
     // the Editor context above, which collides with the default

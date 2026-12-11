@@ -1,0 +1,6 @@
+info : Adding PackageReference for package 'Newtonsoft.Json' into project 'src/Api/Api.csproj'.
+info : Restoring packages for /repo/src/Api/Api.csproj...
+info :   CACHE https://api.nuget.org/v3-flatcontainer/newtonsoft.json/index.json
+error: NU1102: Unable to find package Newtonsoft.Json with version (>= 99.0.0)
+error:   - Found 86 version(s) in nuget.org [ Nearest version: 14.0.1-beta2 ]
+error: Package 'Newtonsoft.Json' is incompatible with 'all' frameworks in project 'src/Api/Api.csproj'.

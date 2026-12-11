@@ -1,8 +1,14 @@
 use crate::{commit_view::CommitView, create_tag_at_commit};
-use git::Oid;
+use anyhow::Result;
+use futures::channel::oneshot;
+use git::{
+    Oid,
+    repository::{GitOperation, ResetMode},
+};
+use git_ui_core::notifications::show_error_toast;
 use gpui::{
-    Action, ClipboardItem, Entity, FocusHandle, KeyContext, SharedString, WeakEntity, Window,
-    actions,
+    Action, ClipboardItem, Entity, FocusHandle, KeyContext, PromptLevel, SharedString, WeakEntity,
+    Window, actions,
 };
 use project::{GIT_COMMAND_TASK_TAG, git_store::Repository};
 
@@ -58,6 +64,10 @@ pub(crate) fn commit_context_menu(
     let header = match &ref_name {
         Some(ref_name) => format!("Ref {ref_name}"),
         None => format!("Commit {sha_short}"),
+    };
+    let run = CommitMenuRunner {
+        repository: repository.clone(),
+        workspace: workspace.clone(),
     };
 
     ContextMenu::build(window, cx, move |context_menu, _, _| {
@@ -160,6 +170,71 @@ pub(crate) fn commit_context_menu(
                     );
                 })
             })
+            .separator()
+            .entry("Checkout Revision", None, {
+                let run = run.clone();
+                move |_, cx| {
+                    run.job(
+                        format!("switch --detach {}", sha.display_short()),
+                        cx,
+                        |repo, _| repo.checkout_revision(sha.to_string()),
+                    )
+                }
+            })
+            .entry("New Branch from Here…", None, {
+                let run = run.clone();
+                move |window, cx| {
+                    let Some(repository) = run.repository() else {
+                        return;
+                    };
+                    run.workspace
+                        .update(cx, |workspace, cx| {
+                            crate::branch_popup::open_new_branch_modal(
+                                workspace,
+                                repository,
+                                Some(sha.to_string().into()),
+                                window,
+                                cx,
+                            );
+                        })
+                        .log_err();
+                }
+            })
+            .entry("Cherry-pick", None, {
+                let run = run.clone();
+                move |_, cx| {
+                    run.job(
+                        format!("cherry-pick {}", sha.display_short()),
+                        cx,
+                        |repo, _| repo.start_operation(GitOperation::CherryPick, sha.to_string()),
+                    )
+                }
+            })
+            .entry("Revert Commit", None, {
+                let run = run.clone();
+                move |_, cx| {
+                    run.job(format!("revert {}", sha.display_short()), cx, |repo, _| {
+                        repo.start_operation(GitOperation::Revert, sha.to_string())
+                    })
+                }
+            })
+            .submenu("Reset Current Branch to Here", {
+                let run = run.clone();
+                move |menu, _, _| {
+                    menu.entry("Soft (keep changes staged)", None, {
+                        let run = run.clone();
+                        move |_, cx| run.reset(sha, ResetMode::Soft, cx)
+                    })
+                    .entry("Mixed (keep changes unstaged)", None, {
+                        let run = run.clone();
+                        move |_, cx| run.reset(sha, ResetMode::Mixed, cx)
+                    })
+                    .entry("Hard (discard changes)…", None, {
+                        let run = run.clone();
+                        move |window, cx| run.reset_hard(sha, window, cx)
+                    })
+                }
+            })
             .map(|mut menu| {
                 menu = menu.separator().header("Custom Commands");
 
@@ -198,6 +273,73 @@ pub(crate) fn commit_context_menu(
                 menu
             })
     })
+}
+
+/// Runs the git operations picked from a commit's context menu.
+#[derive(Clone)]
+struct CommitMenuRunner {
+    repository: Option<WeakEntity<Repository>>,
+    workspace: WeakEntity<Workspace>,
+}
+
+impl CommitMenuRunner {
+    fn repository(&self) -> Option<Entity<Repository>> {
+        self.repository.as_ref()?.upgrade()
+    }
+
+    fn job(
+        &self,
+        command: String,
+        cx: &mut App,
+        job: impl FnOnce(&mut Repository, &mut Context<Repository>) -> oneshot::Receiver<Result<()>>,
+    ) {
+        let Some(repository) = self.repository() else {
+            return;
+        };
+        let job = repository.update(cx, job);
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |cx| {
+            let result = job
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("The git operation was canceled")));
+            if let Err(error) = result
+                && let Some(workspace) = workspace.upgrade()
+            {
+                cx.update(|cx| show_error_toast(workspace, command, error, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn reset(&self, sha: Oid, mode: ResetMode, cx: &mut App) {
+        let flag = match mode {
+            ResetMode::Soft => "--soft",
+            ResetMode::Mixed => "--mixed",
+            ResetMode::Hard => "--hard",
+        };
+        self.job(
+            format!("reset {flag} {}", sha.display_short()),
+            cx,
+            |repo, cx| repo.reset(sha.to_string(), mode, cx),
+        );
+    }
+
+    fn reset_hard(&self, sha: Oid, window: &mut Window, cx: &mut App) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Reset the current branch to {}?", sha.display_short()),
+            Some("All uncommitted changes to tracked files will be lost."),
+            &["Reset", "Cancel"],
+            cx,
+        );
+        let run = self.clone();
+        cx.spawn(async move |cx| {
+            if answer.await == Ok(0) {
+                cx.update(|cx| run.reset(sha, ResetMode::Hard, cx));
+            }
+        })
+        .detach();
+    }
 }
 
 pub(crate) fn git_task_context(

@@ -1,0 +1,45 @@
+{
+  "version": 2,
+  "problems": [],
+  "searchResult": [
+    {
+      "sourceName": "nuget.org",
+      "packages": [
+        {
+          "id": "Newtonsoft.Json",
+          "latestVersion": "13.0.4",
+          "totalDownloads": 10038357843,
+          "owners": "dotnetfoundation, jamesnk, newtonsoft",
+          "description": "Json.NET is a popular high-performance JSON framework for .NET",
+          "projectUrl": "https://www.newtonsoft.com/json"
+        },
+        {
+          "id": "Newtonsoft.Json.Bson",
+          "latestVersion": "1.0.3",
+          "totalDownloads": 1501047280,
+          "owners": "dotnetfoundation, jamesnk, newtonsoft"
+        }
+      ]
+    },
+    {
+      "sourceName": "mirror",
+      "packages": [
+        {
+          "id": "Newtonsoft.Json",
+          "latestVersion": "13.0.4",
+          "totalDownloads": 10038357843
+        }
+      ]
+    },
+    {
+      "sourceName": "https://feed.invalid/index.json",
+      "problems": [
+        {
+          "text": "Unable to load the service index for source https://feed.invalid/index.json.",
+          "problemType": "Error"
+        }
+      ],
+      "packages": []
+    }
+  ]
+}

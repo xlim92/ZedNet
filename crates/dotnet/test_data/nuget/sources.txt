@@ -1,0 +1,7 @@
+Registered Sources:
+  1.  mirror [Enabled]
+      https://mirror.invalid/repository/nuget-group/index.json
+  2.  nuget.org [Enabled]
+      https://api.nuget.org/v3/index.json
+  3.  Local packages [Disabled]
+      /repo/local-feed

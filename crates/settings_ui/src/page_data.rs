@@ -5153,7 +5153,7 @@ fn window_and_layout_page() -> SettingsPage {
         ]
     }
 
-    fn layout_section() -> [SettingsPageItem; 6] {
+    fn layout_section() -> [SettingsPageItem; 8] {
         [
             SettingsPageItem::SectionHeader("Layout"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -5165,6 +5165,34 @@ fn window_and_layout_page() -> SettingsPage {
                     pick: |settings_content| settings_content.workspace.bottom_dock_layout.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.workspace.bottom_dock_layout = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Panel Buttons",
+                description: "Show panel buttons in the status bar or on tool window bars along the window edges.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("panel_buttons"),
+                    pick: |settings_content| settings_content.workspace.panel_buttons.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.workspace.panel_buttons = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Dock Size",
+                description: "Whether every panel keeps its own size or all panels of a dock share one size.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("dock_size"),
+                    pick: |settings_content| settings_content.workspace.dock_size.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.workspace.dock_size = value;
                     },
                 }),
                 metadata: None,

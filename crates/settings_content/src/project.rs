@@ -721,6 +721,11 @@ pub struct AutoFetchSettingsContent {
     ///
     /// Default: 60
     pub interval_secs: Option<u64>,
+    /// Whether to fetch all remotes (`git fetch --all`) instead of only the default
+    /// branch's remote and the current branch's upstream remote.
+    ///
+    /// Default: false
+    pub all_remotes: Option<bool>,
 }
 
 #[with_fallible_options]

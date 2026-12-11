@@ -24,6 +24,7 @@ mod status_bar;
 pub mod tasks;
 mod theme_preview;
 mod toast_layer;
+pub mod tool_window_bar;
 mod toolbar;
 pub mod welcome;
 pub mod workspace_error;
@@ -118,6 +119,7 @@ use settings::{
     CenteredPaddingSettings, DefaultOpenBehavior, Settings, SettingsLocation, SettingsStore,
     update_settings_file,
 };
+use tool_window_bar::{TOOL_WINDOW_BAR_WIDTH, ToolWindowBar, ToolWindowBarSide};
 
 use sqlez::{
     bindable::{Bind, Column, StaticColumnCount},
@@ -1046,6 +1048,7 @@ pub fn prompt_for_open_path_and_open(
 pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     component::init();
     theme_preview::init(cx);
+    tool_window_bar::init(cx);
     toast_layer::init(cx);
     history_manager::init(app_state.fs.clone(), cx);
 
@@ -1708,6 +1711,8 @@ pub struct Workspace {
     left_dock: Entity<Dock>,
     bottom_dock: Entity<Dock>,
     right_dock: Entity<Dock>,
+    left_tool_window_bar: Entity<ToolWindowBar>,
+    right_tool_window_bar: Entity<ToolWindowBar>,
     panes: Vec<Entity<Pane>>,
     panes_by_item: HashMap<EntityId, WeakEntity<Pane>>,
     active_pane: Entity<Pane>,
@@ -2110,6 +2115,22 @@ impl Workspace {
         let left_dock_buttons = cx.new(|cx| PanelButtons::new(left_dock.clone(), cx));
         let bottom_dock_buttons = cx.new(|cx| PanelButtons::new(bottom_dock.clone(), cx));
         let right_dock_buttons = cx.new(|cx| PanelButtons::new(right_dock.clone(), cx));
+        let left_tool_window_bar = cx.new(|cx| {
+            ToolWindowBar::new(
+                ToolWindowBarSide::Left,
+                vec![left_dock.clone(), bottom_dock.clone()],
+                weak_handle.clone(),
+                cx,
+            )
+        });
+        let right_tool_window_bar = cx.new(|cx| {
+            ToolWindowBar::new(
+                ToolWindowBarSide::Right,
+                vec![right_dock.clone()],
+                weak_handle.clone(),
+                cx,
+            )
+        });
         let multi_workspace = window
             .root::<MultiWorkspace>()
             .flatten()
@@ -2142,6 +2163,7 @@ impl Workspace {
 
         let subscriptions = vec![
             cx.observe_window_activation(window, Self::on_window_activation_changed),
+            cx.observe_global::<tool_window_bar::DockLayout>(|_, cx| cx.notify()),
             cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
                 // Settings can only affect the title through these two values,
                 // so skip the recomputation when they are unchanged.
@@ -2243,6 +2265,8 @@ impl Workspace {
             left_dock,
             bottom_dock,
             right_dock,
+            left_tool_window_bar,
+            right_tool_window_bar,
             _panels_task: None,
             project: project.clone(),
             follower_states: Default::default(),
@@ -2617,27 +2641,15 @@ impl Workspace {
     }
 
     pub fn capture_dock_state(&self, _window: &Window, cx: &App) -> DockStructure {
-        let left_dock = self.left_dock.read(cx);
-        let left_visible = left_dock.is_open();
-        let left_active_panel = left_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
+        let (left_visible, left_active_panel) = self.left_dock.read(cx).serialized_state(cx);
         // `zoomed_position` is kept in sync with individual panel zoom state
         // by the dock code in `Dock::new` and `Dock::add_panel`.
         let left_dock_zoom = self.zoomed_position == Some(DockPosition::Left);
 
-        let right_dock = self.right_dock.read(cx);
-        let right_visible = right_dock.is_open();
-        let right_active_panel = right_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
+        let (right_visible, right_active_panel) = self.right_dock.read(cx).serialized_state(cx);
         let right_dock_zoom = self.zoomed_position == Some(DockPosition::Right);
 
-        let bottom_dock = self.bottom_dock.read(cx);
-        let bottom_visible = bottom_dock.is_open();
-        let bottom_active_panel = bottom_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
+        let (bottom_visible, bottom_active_panel) = self.bottom_dock.read(cx).serialized_state(cx);
         let bottom_dock_zoom = self.zoomed_position == Some(DockPosition::Bottom);
 
         DockStructure {
@@ -2844,11 +2856,11 @@ impl Workspace {
     fn dock_size(&self, dock: &Dock, window: &Window, cx: &App) -> Option<Pixels> {
         let panel = dock.active_panel()?;
         let size_state = dock
-            .stored_panel_size_state(panel.as_ref())
+            .effective_panel_size_state(panel.as_ref(), cx)
             .unwrap_or_default();
         let position = dock.position();
 
-        let use_flex = panel.has_flexible_size(window, cx);
+        let use_flex = dock::panel_uses_flexible_size(panel.as_ref(), window, cx);
 
         if position.axis() == Axis::Horizontal
             && use_flex
@@ -2926,11 +2938,14 @@ impl Workspace {
         };
 
         let opposite_dock = self.dock_at_position(opposite_position).read(cx);
-        let panel = opposite_dock.visible_panel()?;
+        // An undocked panel is drawn over the editor: only the panel kept in the layout takes space.
+        let panel = opposite_dock.layout_panel(cx)?;
         let mut size_state = opposite_dock
-            .stored_panel_size_state(panel.as_ref())
+            .effective_panel_size_state(panel.as_ref(), cx)
             .unwrap_or_default();
-        if size_state.flex.is_none() && panel.has_flexible_size(window, cx) {
+        if dock::dock_size_is_shared(cx) {
+            size_state.flex = None;
+        } else if size_state.flex.is_none() && panel.has_flexible_size(window, cx) {
             size_state.flex = self.default_dock_flex(opposite_position);
         }
         Some((panel.clone(), size_state))
@@ -5145,6 +5160,15 @@ impl Workspace {
                 {
                     focus_center |= panel.panel_focus_handle(cx).contains_focused(window, cx);
                     dock.set_open(false, window, cx);
+                }
+            });
+        }
+
+        // Focus moved to the editor or another dock, so hide the panels drawn over the editor.
+        for dock in self.all_docks() {
+            dock.update(cx, |dock, cx| {
+                if Some(dock.position()) != dock_to_reveal {
+                    dock.hide_undocked_panel(window, cx);
                 }
             });
         }
@@ -9155,11 +9179,11 @@ impl Workspace {
         // included in the element tree so its focus handle remains mounted — without
         // this, toggle_panel_focus cannot focus the panel when the dock is closed.
         let dock = dock.read(cx);
-        if let Some(panel) = dock.visible_panel() {
-            let size_state = dock.stored_panel_size_state(panel.as_ref());
+        if let Some(panel) = dock.layout_panel(cx) {
+            let size_state = dock.effective_panel_size_state(panel.as_ref(), cx);
             let min_size = panel.min_size(window, cx);
             if position.axis() == Axis::Horizontal {
-                let use_flexible = panel.has_flexible_size(window, cx);
+                let use_flexible = dock::panel_uses_flexible_size(panel.as_ref(), window, cx);
                 let flex_grow = if use_flexible {
                     size_state
                         .and_then(|state| state.flex)
@@ -9194,9 +9218,40 @@ impl Workspace {
                     .unwrap_or_else(|| panel.default_size(window, cx));
                 container = container.h(size);
             }
+        } else if dock.is_open_undocked(cx) {
+            // Only an undocked panel is shown: the dock keeps its place in the tree for the
+            // panel drawn over the editor, but takes no space.
+            container = match position.axis() {
+                Axis::Horizontal => container.w(px(0.)),
+                Axis::Vertical => container.h(px(0.)),
+            };
         }
 
         Some(container)
+    }
+
+    fn wrap_with_tool_window_bars(&self, layout: Div, cx: &App) -> AnyElement {
+        if !tool_window_bar::tool_window_bars_enabled(cx) {
+            return layout.into_any_element();
+        }
+        h_flex()
+            .size_full()
+            .child(self.left_tool_window_bar.clone())
+            .child(layout.flex_1().min_w_0())
+            .child(self.right_tool_window_bar.clone())
+            .into_any_element()
+    }
+
+    /// Docks and the center live between the tool window bars, so their sizes are measured
+    /// from the bars' inner edges.
+    fn bounds_without_tool_window_bars(bounds: Bounds<Pixels>, cx: &App) -> Bounds<Pixels> {
+        if !tool_window_bar::tool_window_bars_enabled(cx) {
+            return bounds;
+        }
+        let mut bounds = bounds;
+        bounds.origin.x += TOOL_WINDOW_BAR_WIDTH;
+        bounds.size.width = (bounds.size.width - TOOL_WINDOW_BAR_WIDTH * 2.).max(Pixels::ZERO);
+        bounds
     }
 
     /// Returns the currently-visible major window regions ("parts"), in a stable
@@ -10383,6 +10438,8 @@ impl Render for Workspace {
                                 canvas(
                                     move |bounds, window, cx| {
                                         this.update(cx, |this, cx| {
+                                            let bounds =
+                                                Self::bounds_without_tool_window_bars(bounds, cx);
                                             let bounds_changed = this.bounds != bounds;
                                             this.bounds = bounds;
 
@@ -10459,7 +10516,7 @@ impl Render for Workspace {
                                 ))
                             })
                             .child({
-                                match bottom_dock_layout {
+                                let layout = match bottom_dock_layout {
                                     BottomDockLayout::Full => div()
                                         .flex()
                                         .flex_col()
@@ -10698,7 +10755,8 @@ impl Render for Workspace {
                                             window,
                                             cx,
                                         )),
-                                }
+                                };
+                                self.wrap_with_tool_window_bars(layout, cx)
                             })
                             .children(self.zoomed.as_ref().and_then(|view| {
                                 let zoomed_view = view.upgrade()?;

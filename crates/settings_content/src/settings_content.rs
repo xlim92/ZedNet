@@ -443,6 +443,12 @@ pub struct SettingsContent {
 
     pub project_panel: Option<ProjectPanelSettingsContent>,
 
+    pub solution_explorer: Option<SolutionExplorerSettingsContent>,
+
+    pub nuget_panel: Option<NuGetPanelSettingsContent>,
+
+    pub test_explorer: Option<TestExplorerSettingsContent>,
+
     /// Configuration for Node-related features
     pub node: Option<NodeBinarySettings>,
 
@@ -579,7 +585,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
-        node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
+        solution_explorer, nuget_panel, test_explorer, node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
         instrumentation,
     },
@@ -1398,6 +1404,69 @@ pub enum HourFormat {
 
 #[with_fallible_options]
 #[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
+pub struct SolutionExplorerSettingsContent {
+    /// Whether to show the Solution Explorer button when a .NET solution is open.
+    ///
+    /// Default: true
+    pub button: Option<bool>,
+    /// Where to dock the Solution Explorer.
+    ///
+    /// Default: left
+    pub dock: Option<DockPosition>,
+    /// Default width of the Solution Explorer when docked to the left or right.
+    ///
+    /// Default: 300
+    pub default_width: Option<PixelSetting>,
+    /// Default height of the Solution Explorer when docked to the bottom.
+    ///
+    /// Default: 300
+    pub default_height: Option<PixelSetting>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
+pub struct NuGetPanelSettingsContent {
+    /// Whether to show the NuGet panel button when a .NET solution is open.
+    ///
+    /// Default: true
+    pub button: Option<bool>,
+    /// Where to dock the NuGet panel.
+    ///
+    /// Default: bottom
+    pub dock: Option<DockPosition>,
+    /// Default width of the NuGet panel when docked to the left or right.
+    ///
+    /// Default: 400
+    pub default_width: Option<PixelSetting>,
+    /// Default height of the NuGet panel when docked to the bottom.
+    ///
+    /// Default: 300
+    pub default_height: Option<PixelSetting>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
+pub struct TestExplorerSettingsContent {
+    /// Whether to show the Unit Tests panel button when the .NET solution has test projects.
+    ///
+    /// Default: true
+    pub button: Option<bool>,
+    /// Where to dock the Unit Tests panel.
+    ///
+    /// Default: bottom
+    pub dock: Option<DockPosition>,
+    /// Default width of the Unit Tests panel when docked to the left or right.
+    ///
+    /// Default: 300
+    pub default_width: Option<PixelSetting>,
+    /// Default height of the Unit Tests panel when docked to the bottom.
+    ///
+    /// Default: 300
+    pub default_height: Option<PixelSetting>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
 pub struct OutlinePanelSettingsContent {
     /// Whether to show the outline panel button in the status bar.
     ///
@@ -1410,7 +1479,7 @@ pub struct OutlinePanelSettingsContent {
     /// The position of outline panel
     ///
     /// Default: right (Agentic layout), left (Classic layout)
-    pub dock: Option<DockSide>,
+    pub dock: Option<DockPosition>,
     /// Whether to show file icons in the outline panel.
     ///
     /// Default: true
@@ -1539,6 +1608,10 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: false
     pub open_markdown_files_in_preview: Option<bool>,
+    /// How Markdown files are shown when opened.
+    ///
+    /// Default: tab
+    pub view_mode: Option<MarkdownViewModeContent>,
     /// Whether to limit the width of the rendered markdown content. When
     /// enabled, content is constrained to `max_width` and centered
     /// horizontally within the preview pane, for optimal readability.
@@ -1550,6 +1623,22 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: 800
     pub max_width: Option<PixelSetting>,
+}
+
+#[derive(
+    Clone, Copy, Default, PartialEq, Eq, Debug, JsonSchema, MergeFrom, Deserialize, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkdownViewModeContent {
+    /// A plain editor; the preview opens in its own tab.
+    #[default]
+    Tab,
+    /// One tab that starts with only the editor and can switch to the preview.
+    Editor,
+    /// One tab that starts with the editor and the preview side by side.
+    Split,
+    /// One tab that starts with only the preview and can switch to the editor.
+    Preview,
 }
 
 /// The settings for the image viewer.

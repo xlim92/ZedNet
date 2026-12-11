@@ -5179,6 +5179,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
+name = "dotnet"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "db",
+ "editor",
+ "file_icons",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "libc",
+ "log",
+ "project",
+ "quick-xml 0.41.0",
+ "serde",
+ "serde_json",
+ "settings",
+ "task",
+ "terminal",
+ "terminal_view",
+ "ui",
+ "util",
+ "uuid",
+ "workspace",
+ "zed_actions",
+]
+
+[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15393,6 +15421,7 @@ dependencies = [
  "remote_server",
  "rpc",
  "semver",
+ "serde",
  "serde_json",
  "settings",
  "telemetry",
@@ -16599,6 +16628,29 @@ dependencies = [
  "workspace",
  "zed_actions",
  "ztracing",
+]
+
+[[package]]
+name = "search_everywhere"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "command_palette",
+ "command_palette_hooks",
+ "editor",
+ "file_icons",
+ "futures 0.3.34",
+ "fuzzy_nucleo",
+ "gpui",
+ "language",
+ "lsp",
+ "menu",
+ "picker",
+ "project",
+ "serde_json",
+ "ui",
+ "util",
+ "workspace",
 ]
 
 [[package]]
@@ -18955,6 +19007,7 @@ dependencies = [
  "cloud_api_types",
  "command_palette_hooks",
  "db",
+ "dotnet",
  "fs",
  "git_ui_core",
  "gpui",
@@ -23117,6 +23170,7 @@ dependencies = [
  "debugger_ui",
  "dev_container",
  "diagnostics",
+ "dotnet",
  "edit_prediction",
  "edit_prediction_ui",
  "editor",
@@ -23197,6 +23251,7 @@ dependencies = [
  "sandbox",
  "sandbox_linux",
  "search",
+ "search_everywhere",
  "semver",
  "serde",
  "serde_json",

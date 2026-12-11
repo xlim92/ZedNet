@@ -15,6 +15,7 @@ use gpui::{
     InteractiveElement, ParentElement, Render, Styled, Subscription, WeakEntity, Window, anchored,
     deferred,
 };
+use markdown_preview::markdown_editor_view::MarkdownEditorView;
 use project::{
     DisableAiSettings,
     project_settings::{DiagnosticSeverity, ProjectSettings},
@@ -38,6 +39,7 @@ pub struct QuickActionBar {
     _inlay_hints_enabled_subscription: Option<Subscription>,
     _ai_settings_subscription: Subscription,
     active_item: Option<Box<dyn ItemHandle>>,
+    active_editor: Option<Entity<Editor>>,
     buffer_search_bar: Entity<BufferSearchBar>,
     show: bool,
     toggle_selections_handle: PopoverMenuHandle<ContextMenu>,
@@ -69,6 +71,7 @@ impl QuickActionBar {
             _inlay_hints_enabled_subscription: None,
             _ai_settings_subscription: ai_settings_subscription,
             active_item: None,
+            active_editor: None,
             buffer_search_bar,
             show: true,
             toggle_selections_handle: Default::default(),
@@ -82,9 +85,7 @@ impl QuickActionBar {
     }
 
     fn active_editor(&self) -> Option<Entity<Editor>> {
-        self.active_item
-            .as_ref()
-            .and_then(|item| item.downcast::<Editor>())
+        self.active_editor.clone()
     }
 
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -784,10 +785,14 @@ impl ToolbarItemView for QuickActionBar {
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
         self.active_item = active_pane_item.map(ItemHandle::boxed_clone);
-        if let Some(active_item) = active_pane_item {
+        self.active_editor = active_pane_item.and_then(|item| {
+            item.downcast::<Editor>()
+                .or_else(|| MarkdownEditorView::editor_of(item, cx))
+        });
+        if active_pane_item.is_some() {
             self._inlay_hints_enabled_subscription.take();
 
-            if let Some(editor) = active_item.downcast::<Editor>() {
+            if let Some(editor) = self.active_editor.clone() {
                 let (
                     mut inlay_hints_enabled,
                     mut supports_inlay_hints,

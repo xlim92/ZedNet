@@ -325,58 +325,67 @@ impl Render for TitleBar {
             }
         }
 
+        // The side columns share the free space equally, which keeps the build buttons in the
+        // middle. They have no mouse handlers, so their empty parts still drag the window.
         children.push(
             h_flex()
                 .h_full()
-                .gap_0p5()
-                .map(|title_bar| {
-                    let mut render_project_items = title_bar_settings.show_branch_name
-                        || title_bar_settings.show_project_items;
-                    title_bar
-                        .when_some(
-                            self.application_menu.clone().filter(|_| !show_menus),
-                            |title_bar, menu| {
-                                // Hide the project/branch items to make room when the
-                                // menu bar is expanded -- except in accessible mode,
-                                // where the menu bar is always expanded but those
-                                // controls must still remain reachable.
-                                render_project_items &= !menu
-                                    .update(cx, |menu, cx| menu.all_menus_shown(cx))
-                                    || cx.accessible_mode();
-                                title_bar.child(menu)
-                            },
-                        )
-                        .children(self.render_restricted_mode(cx))
-                        .when(render_project_items, |title_bar| {
+                .flex_1()
+                .debug_selector(|| "title-bar-left".into())
+                .child(
+                    h_flex()
+                        .h_full()
+                        .gap_0p5()
+                        .map(|title_bar| {
+                            let mut render_project_items = title_bar_settings.show_branch_name
+                                || title_bar_settings.show_project_items;
                             title_bar
-                                .when(title_bar_settings.show_project_items, |title_bar| {
-                                    title_bar
-                                        .children(self.render_project_host(cx))
-                                        .child(self.render_project_name(project_name, window, cx))
-                                })
                                 .when_some(
-                                    repository.filter(|_| is_git_enabled),
-                                    |title_bar, repository| {
-                                        title_bar.children(self.render_worktree_and_branch(
-                                            repository,
-                                            linked_worktree_name,
-                                            cx,
-                                        ))
+                                    self.application_menu.clone().filter(|_| !show_menus),
+                                    |title_bar, menu| {
+                                        // Hide the project/branch items to make room when the
+                                        // menu bar is expanded -- except in accessible mode,
+                                        // where the menu bar is always expanded but those
+                                        // controls must still remain reachable.
+                                        render_project_items &= !menu
+                                            .update(cx, |menu, cx| menu.all_menus_shown(cx))
+                                            || cx.accessible_mode();
+                                        title_bar.child(menu)
                                     },
                                 )
+                                .children(self.render_restricted_mode(cx))
+                                .when(render_project_items, |title_bar| {
+                                    title_bar
+                                        .when(title_bar_settings.show_project_items, |title_bar| {
+                                            title_bar.children(self.render_project_host(cx)).child(
+                                                self.render_project_name(project_name, window, cx),
+                                            )
+                                        })
+                                        .when_some(
+                                            repository.filter(|_| is_git_enabled),
+                                            |title_bar, repository| {
+                                                title_bar.children(self.render_worktree_and_branch(
+                                                    repository,
+                                                    linked_worktree_name,
+                                                    cx,
+                                                ))
+                                            },
+                                        )
+                                })
                         })
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                )
                 .into_any_element(),
         );
 
-        children.push(self.render_collaborator_list(window, cx).into_any_element());
-
-        if title_bar_settings.show_onboarding_banner {
-            if let Some(banner) = &self.banner {
-                children.push(banner.clone().into_any_element())
-            }
-        }
+        children.push(
+            h_flex()
+                .flex_none()
+                .debug_selector(|| "title-bar-center".into())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(self.render_build_buttons(cx))
+                .into_any_element(),
+        );
 
         let status = self.client.status();
         let status = &*status.borrow();
@@ -396,35 +405,50 @@ impl Render for TitleBar {
 
         children.push(
             h_flex()
-                .pr_1()
-                .gap_1()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(self.render_call_controls(window, cx))
-                .children(self.render_connection_status(status, cx))
-                .child(self.update_version.clone())
-                .when(
-                    user.is_none()
-                        && is_signed_out_or_auth_error
-                        && TitleBarSettings::get_global(cx).show_sign_in,
-                    |this| this.child(self.render_sign_in_button(cx)),
+                .h_full()
+                .flex_1()
+                .justify_end()
+                .debug_selector(|| "title-bar-right".into())
+                .child(self.render_collaborator_list(window, cx))
+                .when(title_bar_settings.show_onboarding_banner, |this| {
+                    this.children(self.banner.clone())
+                })
+                .child(
+                    h_flex()
+                        .pr_1()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(self.render_call_controls(window, cx))
+                        .children(self.render_connection_status(status, cx))
+                        .child(self.update_version.clone())
+                        .children(dotnet::run_configuration::render_selector(
+                            &self.workspace,
+                            cx,
+                        ))
+                        .when(
+                            user.is_none()
+                                && is_signed_out_or_auth_error
+                                && TitleBarSettings::get_global(cx).show_sign_in,
+                            |this| this.child(self.render_sign_in_button(cx)),
+                        )
+                        .when(is_signing_in, |this| {
+                            this.child(
+                                Label::new("Signing in…")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .with_animation(
+                                        "signing-in",
+                                        Animation::new(Duration::from_secs(2))
+                                            .repeat()
+                                            .with_easing(pulsating_between(0.4, 0.8)),
+                                        |label, delta| label.alpha(delta),
+                                    ),
+                            )
+                        })
+                        .when(TitleBarSettings::get_global(cx).show_user_menu, |this| {
+                            this.child(self.render_user_menu_button(cx))
+                        }),
                 )
-                .when(is_signing_in, |this| {
-                    this.child(
-                        Label::new("Signing in…")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .with_animation(
-                                "signing-in",
-                                Animation::new(Duration::from_secs(2))
-                                    .repeat()
-                                    .with_easing(pulsating_between(0.4, 0.8)),
-                                |label, delta| label.alpha(delta),
-                            ),
-                    )
-                })
-                .when(TitleBarSettings::get_global(cx).show_user_menu, |this| {
-                    this.child(self.render_user_menu_button(cx))
-                })
                 .into_any_element(),
         );
 
@@ -811,6 +835,35 @@ impl TitleBar {
         )
     }
 
+    fn render_build_buttons(&self, cx: &App) -> Option<impl IntoElement> {
+        dotnet::find_solution(self.project.read(cx), cx)?;
+        Some(
+            h_flex()
+                .gap_1()
+                .child(build_button(
+                    "dotnet-build",
+                    IconName::ToolHammer,
+                    "Build",
+                    "Build Solution",
+                    zed_actions::dotnet::BuildSolution,
+                ))
+                .child(build_button(
+                    "dotnet-rebuild",
+                    IconName::Rerun,
+                    "Rebuild",
+                    "Rebuild Solution",
+                    zed_actions::dotnet::RebuildSolution,
+                ))
+                .child(build_button(
+                    "dotnet-clean",
+                    IconName::Eraser,
+                    "Clean",
+                    "Clean Solution",
+                    zed_actions::dotnet::CleanSolution,
+                )),
+        )
+    }
+
     fn render_project_name(
         &self,
         name: Option<SharedString>,
@@ -951,10 +1004,17 @@ impl TitleBar {
     ) -> Option<AnyElement> {
         let workspace = self.workspace.upgrade()?;
 
-        let (branch_name, icon_info, is_detached_head) = {
+        let (branch_name, icon_info, is_detached_head, tracking_labels) = {
             let repo = repository.read(cx);
 
             let is_detached_head = repo.branch.is_none();
+            let tracking_labels = repo
+                .branch
+                .as_ref()
+                .and_then(|branch| branch.upstream.as_ref()?.tracking.status())
+                .map_or(Vec::new(), |status| {
+                    branch_tracking_labels(status.ahead, status.behind)
+                });
 
             let branch_name = repo
                 .branch
@@ -985,7 +1045,7 @@ impl TitleBar {
                 (IconName::GitBranch, Color::Muted)
             };
 
-            (branch_name, icon_info, is_detached_head)
+            (branch_name, icon_info, is_detached_head, tracking_labels)
         };
 
         let settings = TitleBarSettings::get_global(cx);
@@ -1126,6 +1186,11 @@ impl TitleBar {
                     )
                 })
                 .children(branch_picker)
+                .children(
+                    tracking_labels.into_iter().map(|(label, color)| {
+                        Label::new(label).size(LabelSize::Small).color(color)
+                    }),
+                )
                 .into_any_element(),
         )
     }
@@ -1469,6 +1534,32 @@ fn delta_checkout_identity<'a>(
     Some((source_path, worktree_name))
 }
 
+fn build_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    tooltip: &'static str,
+    action: impl Action,
+) -> Button {
+    Button::new(id, label)
+        .start_icon(Icon::new(icon).size(IconSize::Small))
+        .tooltip(Tooltip::for_action_title(tooltip, &action))
+        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+}
+
+/// The arrows shown next to the current branch, as in the branch popup: commits waiting in
+/// its upstream (`↙`) and commits not pushed yet (`↗`).
+fn branch_tracking_labels(ahead: u32, behind: u32) -> Vec<(SharedString, Color)> {
+    let mut labels = Vec::new();
+    if behind > 0 {
+        labels.push((format!("↙{behind}").into(), Color::Accent));
+    }
+    if ahead > 0 {
+        labels.push((format!("↗{ahead}").into(), Color::Success));
+    }
+    labels
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1479,6 +1570,26 @@ mod tests {
     };
     use platform_title_bar::SidebarWindowControls;
     use settings::{SidebarSide, TitleBarVisibility};
+
+    #[test]
+    fn test_branch_tracking_labels() {
+        let labels = |ahead, behind| {
+            branch_tracking_labels(ahead, behind)
+                .into_iter()
+                .map(|(label, color)| (label.to_string(), color))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(0, 0), []);
+        assert_eq!(labels(5, 0), [("↗5".to_string(), Color::Success)]);
+        assert_eq!(labels(0, 16), [("↙16".to_string(), Color::Accent)]);
+        assert_eq!(
+            labels(5, 16),
+            [
+                ("↙16".to_string(), Color::Accent),
+                ("↗5".to_string(), Color::Success)
+            ]
+        );
+    }
 
     #[gpui::test]
     async fn test_title_bar_visibility(cx: &mut TestAppContext) {
@@ -1643,6 +1754,69 @@ mod tests {
                 Some((source.to_path_buf(), SharedString::from("thread-alpha")))
             ]
         );
+    }
+
+    #[gpui::test]
+    async fn test_build_buttons_centered_and_run_configurations_on_the_right(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let mut settings = SettingsStore::test(cx);
+            settings.update_user_settings(cx, |settings| {
+                settings.title_bar.get_or_insert_default().show = Some(TitleBarVisibility::Always);
+            });
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            command_palette_hooks::init(cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.create_dir(Path::new(util::path!("/repo/.run")))
+            .await
+            .expect("create .run");
+        fs.insert_file(util::path!("/repo/App.slnx"), b"<Solution />".to_vec())
+            .await;
+        fs.insert_file(
+            util::path!("/repo/.run/Start.run.xml"),
+            br#"<component name="ProjectRunConfigurationManager">
+  <configuration name="Start docker env" type="ShConfigurationType">
+    <option name="SCRIPT_PATH" value="$PROJECT_DIR$/Docker/docker.sh" />
+  </configuration>
+</component>"#
+                .to_vec(),
+        )
+        .await;
+        let project = Project::test(fs, [util::path!("/repo").as_ref()], cx).await;
+        cx.update(|cx| {
+            let project = project.read(cx);
+            call::init(project.client(), project.user_store(), cx);
+            init(cx);
+        });
+        let (_workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.run_until_parked();
+
+        let mut bounds = |selector| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not rendered"))
+        };
+        let left = bounds("title-bar-left");
+        let center = bounds("title-bar-center");
+        let right = bounds("title-bar-right");
+        let run_configurations = bounds("run-configuration-selector");
+
+        assert!(center.size.width > px(0.), "build buttons are rendered");
+        assert!(left.right() <= center.left() && center.right() <= right.left());
+        let middle = (left.left() + right.right()) / 2.;
+        assert!(
+            (center.center().x - middle).abs() < px(1.),
+            "build buttons are centered: {center:?} in {left:?}..{right:?}"
+        );
+        assert!(
+            run_configurations.left() >= right.left()
+                && run_configurations.right() <= right.right()
+        );
+        assert!(run_configurations.left() > middle);
     }
 
     async fn init_test(

@@ -147,6 +147,21 @@ actions!(
         CopyBranchName,
         /// Creates a tag at HEAD.
         CreateTagAtHead,
+        /// Fetches all remotes and updates the current branch from its upstream,
+        /// stashing local changes around the update.
+        UpdateProject,
+        /// Commits staged changes, then pushes the current branch.
+        CommitAndPush,
+        /// Creates a new branch from the current one and checks it out.
+        NewBranch,
+        /// Checks out a tag or any other revision with a detached HEAD.
+        CheckoutRevision,
+        /// Shows the changes between the current file and a branch, tag or revision.
+        CompareFileWithRevision,
+        /// Aborts the merge, rebase, cherry-pick or revert waiting for conflicts to be resolved.
+        AbortOperation,
+        /// Continues the merge, rebase, cherry-pick or revert after conflicts were resolved.
+        ContinueOperation,
     ]
 );
 

@@ -1,0 +1,31 @@
+{
+  // Comments and trailing commas are accepted by `dotnet run`.
+  "$schema": "https://json.schemastore.org/launchsettings.json",
+  "iisSettings": {
+    "windowsAuthentication": false,
+    "iisExpress": { "applicationUrl": "http://localhost:31234", "sslPort": 44300 }
+  },
+  "profiles": {
+    "https": {
+      "commandName": "Project",
+      "dotnetRunMessages": true,
+      "launchBrowser": true,
+      "applicationUrl": "https://localhost:7001;http://localhost:5001",
+      "environmentVariables": { "ASPNETCORE_ENVIRONMENT": "Development" }
+    },
+    "IIS Express": {
+      "commandName": "IISExpress",
+      "launchBrowser": true
+    },
+    "http": {
+      "commandName": "Project",
+      "applicationUrl": "http://localhost:5001",
+    },
+    "Docker": {
+      "commandName": "Docker"
+    },
+    "Local profile": {
+      "commandName": "Project"
+    },
+  }
+}

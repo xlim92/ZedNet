@@ -734,6 +734,7 @@ fn main() {
         call_hierarchy::init(cx);
         project_bookmarks::init(cx);
         project_symbols::init(cx);
+        search_everywhere::init(cx);
         project_panel::init(cx);
         outline_panel::init(cx);
         tasks_ui::init(cx);
@@ -765,6 +766,7 @@ fn main() {
         notifications::init(app_state.client.clone(), app_state.user_store.clone(), cx);
         collab_ui::init(&app_state, cx);
         git_ui::init(cx);
+        dotnet::init(cx);
         feedback::init(cx);
         markdown_preview::init(cx);
         tabular_data_preview::init(cx);

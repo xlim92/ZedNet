@@ -90,6 +90,9 @@ pub struct CommitView {
     is_shallow_boundary: bool,
     file_filter: Option<RepoPath>,
     reveal_file: Option<RepoPath>,
+    /// Set when the view compares two revisions (or a revision and the working tree)
+    /// instead of showing a commit; holds the view's title.
+    comparison: Option<SharedString>,
     _load_diff_task: Task<Result<()>>,
 }
 
@@ -209,6 +212,88 @@ impl CommitView {
         cx: &mut App,
     ) {
         Self::open_with_options(commit_sha, repo, workspace, options, false, window, cx)
+    }
+
+    /// Opens the changes from `base` to `head` (to the working tree when `head` is `None`),
+    /// optionally only for `file_filter`.
+    pub(crate) fn open_revision_diff(
+        base: String,
+        head: Option<String>,
+        title: SharedString,
+        file_filter: Option<RepoPath>,
+        repo: WeakEntity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let revision_diff = repo
+            .update(cx, |repo, cx| {
+                repo.load_revision_diff(base, head.clone(), cx)
+            })
+            .ok();
+        window
+            .spawn(cx, async move |cx| {
+                let revision_diff = revision_diff?;
+                let repo = repo.upgrade()?;
+                let mut revision_diff = match revision_diff.await {
+                    Ok(revision_diff) => revision_diff,
+                    Err(error) => {
+                        let workspace = workspace.upgrade()?;
+                        cx.update(|_, cx| {
+                            git_ui_core::notifications::show_error_toast(
+                                workspace, "diff", error, cx,
+                            )
+                        })
+                        .ok()?;
+                        return None;
+                    }
+                };
+                if let Some(filter_path) = &file_filter {
+                    revision_diff.files.retain(|file| &file.path == filter_path);
+                }
+                let details = CommitDetails {
+                    // Prefixes the names of the files in the diff, like a commit's short sha.
+                    sha: head.unwrap_or_else(|| "Working Tree".into()).into(),
+                    message: title.clone(),
+                    ..CommitDetails::default()
+                };
+
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let project = workspace.project().clone();
+                        let workspace_entity = cx.entity();
+                        let options = CommitViewOptions {
+                            file_filter,
+                            ..CommitViewOptions::default()
+                        };
+                        let commit_view = cx.new(|cx| {
+                            let mut view = CommitView::new(
+                                details,
+                                revision_diff,
+                                repo,
+                                project,
+                                workspace_entity,
+                                options,
+                                window,
+                                cx,
+                            );
+                            view.comparison = Some(title.clone());
+                            view
+                        });
+                        workspace.active_pane().update(cx, |pane, cx| {
+                            let existing = pane
+                                .items()
+                                .filter_map(|item| item.downcast::<CommitView>())
+                                .find(|view| view.read(cx).comparison.as_ref() == Some(&title));
+                            if let Some(existing) = existing {
+                                pane.remove_item(existing.item_id(), false, false, window, cx);
+                            }
+                            pane.add_item(Box::new(commit_view), true, true, None, window, cx);
+                        })
+                    })
+                    .log_err()
+            })
+            .detach();
     }
 
     pub(crate) fn commit_sha(&self) -> &SharedString {
@@ -464,6 +549,7 @@ impl CommitView {
             is_shallow_boundary,
             file_filter,
             reveal_file,
+            comparison: None,
             _load_diff_task: load_diff_task,
         }
     }
@@ -851,7 +937,23 @@ impl CommitView {
         self.open_file_at_head(&file, window, cx);
     }
 
-    fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(title) = &self.comparison {
+            return h_flex()
+                .w_full()
+                .px_2p5()
+                .py_2p5()
+                .gap_1p5()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    Icon::new(IconName::Diff)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(Label::new(title.clone()))
+                .into_any_element();
+        }
         let commit = &self.commit;
         let author_name = commit.author_name.clone();
         let author_email = commit.author_email.clone();
@@ -1000,6 +1102,7 @@ impl CommitView {
                     }),
             )
             .children(self.render_commit_message(avatar_container_width, window, cx))
+            .into_any_element()
     }
 
     fn render_commit_message(
@@ -1336,12 +1439,18 @@ impl Item for CommitView {
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+        if let Some(title) = &self.comparison {
+            return title.clone();
+        }
         let short_sha = self.commit.sha.get(0..7).unwrap_or(&*self.commit.sha);
         let subject = truncate_and_trailoff(self.commit.message.split('\n').next().unwrap(), 20);
         format!("{short_sha} — {subject}").into()
     }
 
     fn tab_tooltip_content(&self, _: &App) -> Option<TabTooltipContent> {
+        if let Some(title) = &self.comparison {
+            return Some(TabTooltipContent::Text(title.clone()));
+        }
         let short_sha = self.commit.sha.get(0..16).unwrap_or(&*self.commit.sha);
         let subject = self.commit.message.split('\n').next().unwrap();
 
@@ -1522,6 +1631,7 @@ impl Item for CommitView {
                 is_shallow_boundary: self.is_shallow_boundary,
                 file_filter: self.file_filter.clone(),
                 reveal_file: self.reveal_file.clone(),
+                comparison: self.comparison.clone(),
                 _load_diff_task: Task::ready(Ok(())),
             }
         })))
@@ -1567,7 +1677,8 @@ impl Render for CommitViewToolbar {
         };
 
         let commit_view_ref = commit_view.read(cx);
-        let is_stash = commit_view_ref.stash.is_some();
+        // Neither a stash nor a comparison is a commit to show in the graph or on the remote.
+        let is_stash = commit_view_ref.stash.is_some() || commit_view_ref.comparison.is_some();
 
         let (additions, deletions) = commit_view_ref.calculate_changed_lines(cx);
 

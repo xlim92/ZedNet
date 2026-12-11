@@ -852,6 +852,22 @@ actions!(
     ]
 );
 
+pub mod dotnet {
+    use gpui::actions;
+
+    actions!(
+        dotnet,
+        [
+            /// Builds the .NET solution found at the project root.
+            BuildSolution,
+            /// Rebuilds the .NET solution found at the project root from scratch.
+            RebuildSolution,
+            /// Cleans the build output of the .NET solution found at the project root.
+            CleanSolution,
+        ]
+    );
+}
+
 pub mod vim {
     use gpui::actions;
 

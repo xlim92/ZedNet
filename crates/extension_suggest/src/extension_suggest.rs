@@ -12,7 +12,7 @@ const SUGGESTIONS_BY_EXTENSION_ID: &[(&str, &[&str])] = &[
     ("clojure", &["bb", "clj", "cljc", "cljd", "cljs", "edn"]),
     (
         "csharp",
-        &["cs", "csproj", "proj", "props", "slnx", "targets"],
+        &["cs", "csproj", "proj", "props", "sln", "slnx", "targets"],
     ),
     ("csv", &["csv"]),
     ("cython", &["pyx", "pxd", "pxi"]),
@@ -339,6 +339,13 @@ mod tests {
             Some(SuggestedExtension {
                 extension_id: "toml".into(),
                 file_name_or_extension: "Cargo.lock".into()
+            })
+        );
+        assert_eq!(
+            suggest_extension(rel_path("App.sln")),
+            Some(SuggestedExtension {
+                extension_id: "csharp".into(),
+                file_name_or_extension: "sln".into()
             })
         );
         assert_eq!(

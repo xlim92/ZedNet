@@ -151,7 +151,13 @@ impl SystemWindowTabs {
     ) -> impl IntoElement + use<> {
         let entity = cx.entity();
         let settings = ItemSettings::get_global(cx);
-        let close_side = &settings.close_position;
+        // On macOS window tabs close on the left, like native macOS tabs (and Rider), while
+        // `tabs.close_position` keeps controlling editor tabs.
+        let close_side = if cfg!(target_os = "macos") {
+            ClosePosition::Left
+        } else {
+            settings.close_position
+        };
         let show_close_button = &settings.show_close_button;
 
         let rem_size = window.rem_size();

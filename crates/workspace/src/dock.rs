@@ -1,6 +1,7 @@
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
 use crate::persistence::model::DockData;
 use crate::status_bar::HideStatusItem;
+use crate::tool_window_bar::{self, DraggedPanelButton, PanelViewMode};
 use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
 use crate::{Workspace, status_bar::StatusItemView};
 use anyhow::Context as _;
@@ -14,7 +15,7 @@ use gpui::{
     px,
 };
 use serde::{Deserialize, Serialize};
-use settings::{Settings, SettingsStore, TerminalDockPosition};
+use settings::{DockSizeMode, Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
 use ui::{
     ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
@@ -282,6 +283,11 @@ pub struct Dock {
     restoration: DockRestoreState,
     zoom_layer_open: bool,
     modal_layer: Entity<ModalLayer>,
+    /// With `dock_size: "per_dock"`, the size every panel of this dock is given when activated.
+    shared_size: Option<Pixels>,
+    /// The pinned panel an open undocked panel was activated over; the dock keeps it in the
+    /// layout and falls back to it when the undocked panel hides.
+    pinned_under: Option<EntityId>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -349,7 +355,7 @@ impl From<TerminalDockPosition> for DockPosition {
 }
 
 impl DockPosition {
-    fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Left => "Left",
             Self::Bottom => "Bottom",
@@ -384,6 +390,7 @@ pub struct PanelButtons {
 }
 
 pub(crate) const PANEL_SIZE_STATE_KEY: &str = "dock_panel_size";
+const PANEL_DROP_TARGET_GROUP: &str = "dock-panel-drop-target";
 
 fn panel_uses_flexible_width(
     position: DockPosition,
@@ -391,7 +398,20 @@ fn panel_uses_flexible_width(
     window: &Window,
     cx: &App,
 ) -> bool {
-    position.axis() == Axis::Horizontal && panel.has_flexible_size(window, cx)
+    position.axis() == Axis::Horizontal && panel_uses_flexible_size(panel, window, cx)
+}
+
+/// With `dock_size: "per_dock"` all panels of a dock share one fixed size, so flexible sizing is off.
+pub(crate) fn panel_uses_flexible_size(panel: &dyn PanelHandle, window: &Window, cx: &App) -> bool {
+    panel.has_flexible_size(window, cx) && !dock_size_is_shared(cx)
+}
+
+pub(crate) fn dock_size_is_shared(cx: &App) -> bool {
+    WorkspaceSettings::get_global(cx).dock_size == DockSizeMode::PerDock
+}
+
+fn entry_is_undocked(entry: &PanelEntry, cx: &App) -> bool {
+    tool_window_bar::panel_view_mode(entry.panel.panel_key(), cx) == PanelViewMode::Undock
 }
 
 fn resize_panel_entry(
@@ -449,6 +469,8 @@ impl Dock {
                 restoration: DockRestoreState::Restoring { pending: None },
                 zoom_layer_open: false,
                 modal_layer,
+                shared_size: None,
+                pinned_under: None,
             }
         });
 
@@ -502,6 +524,84 @@ impl Dock {
 
     pub fn is_open(&self) -> bool {
         self.is_open
+    }
+
+    /// Whether the dock is open with a panel in the Undock view mode, so it is drawn over the editor.
+    pub fn is_open_undocked(&self, cx: &App) -> bool {
+        self.visible_entry()
+            .is_some_and(|entry| entry_is_undocked(entry, cx))
+    }
+
+    /// The panel the dock shows in the layout: the visible panel unless it is undocked, then the
+    /// pinned panel it was opened over, if any.
+    pub fn layout_panel(&self, cx: &App) -> Option<&Arc<dyn PanelHandle>> {
+        self.layout_entry(cx).map(|entry| &entry.panel)
+    }
+
+    fn layout_entry(&self, cx: &App) -> Option<&PanelEntry> {
+        let entry = self.visible_entry()?;
+        if !entry_is_undocked(entry, cx) {
+            return Some(entry);
+        }
+        let pinned_panel_id = self.pinned_under?;
+        self.panel_entries.iter().find(|entry| {
+            entry.panel.panel_id() == pinned_panel_id && !entry_is_undocked(entry, cx)
+        })
+    }
+
+    /// An open undocked panel, unless a modal is shown: modals are not drawn over deferred elements.
+    fn undocked_overlay_entry(&self, cx: &App) -> Option<&PanelEntry> {
+        self.visible_entry().filter(|entry| {
+            entry_is_undocked(entry, cx) && !self.modal_layer.read(cx).has_active_modal()
+        })
+    }
+
+    /// Hides an open undocked panel: the dock falls back to the pinned panel it covered, or closes.
+    pub fn hide_undocked_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.is_open_undocked(cx) {
+            return false;
+        }
+        let pinned_panel_index = self.pinned_under.take().and_then(|pinned_panel_id| {
+            self.panel_entries.iter().position(|entry| {
+                entry.panel.panel_id() == pinned_panel_id && !entry_is_undocked(entry, cx)
+            })
+        });
+        match pinned_panel_index {
+            Some(index) => self.activate_panel(index, window, cx),
+            None => self.set_open(false, window, cx),
+        }
+        true
+    }
+
+    /// The visibility and active panel to persist. An undocked panel is not restored over the
+    /// editor: the pinned panel it covers is restored instead.
+    pub(crate) fn serialized_state(&self, cx: &App) -> (bool, Option<String>) {
+        let name = |entry: &PanelEntry| entry.panel.persistent_name().to_string();
+        if self.is_open_undocked(cx) {
+            return match self.layout_entry(cx) {
+                Some(pinned_entry) => (true, Some(name(pinned_entry))),
+                None => (false, self.active_panel_entry().map(name)),
+            };
+        }
+        (self.is_open, self.active_panel_entry().map(name))
+    }
+
+    /// The size state the panel is laid out with. With `dock_size: "per_dock"` the dock size is
+    /// app-wide: the last resize of this dock in any window sets it.
+    pub fn effective_panel_size_state(
+        &self,
+        panel: &dyn PanelHandle,
+        cx: &App,
+    ) -> Option<PanelSizeState> {
+        let mut size_state = self.stored_panel_size_state(panel)?;
+        if let Some(size) = tool_window_bar::shared_dock_size(self.position, cx) {
+            size_state.size = Some(size);
+        }
+        Some(size_state)
+    }
+
+    pub(crate) fn panel_handles(&self) -> impl Iterator<Item = &Arc<dyn PanelHandle>> {
+        self.panel_entries.iter().map(|entry| &entry.panel)
     }
 
     fn resizable(&self, cx: &App) -> bool {
@@ -575,6 +675,9 @@ impl Dock {
     fn set_open_internal(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open != self.is_open {
             self.is_open = open;
+            if !open {
+                self.pinned_under = None;
+            }
             if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(open, window, cx);
             }
@@ -899,6 +1002,7 @@ impl Dock {
                         *active_panel_index -= 1;
                     }
                     std::cmp::Ordering::Equal => {
+                        self.remember_shared_size(window, cx);
                         self.active_panel_index = None;
                         self.set_open(false, window, cx);
                     }
@@ -933,6 +1037,11 @@ impl Dock {
         cx: &mut Context<Self>,
     ) {
         if Some(panel_ix) != self.active_panel_index {
+            self.remember_shared_size(window, cx);
+            let covered_pinned_panel = self
+                .visible_entry()
+                .filter(|entry| !entry_is_undocked(entry, cx))
+                .map(|entry| entry.panel.panel_id());
             if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(false, window, cx);
             }
@@ -941,8 +1050,48 @@ impl Dock {
             if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(true, window, cx);
             }
+            // An undocked panel opened over another undocked one keeps the pinned panel below.
+            if self
+                .active_panel_entry()
+                .is_some_and(|entry| entry_is_undocked(entry, cx))
+            {
+                if covered_pinned_panel.is_some() {
+                    self.pinned_under = covered_pinned_panel;
+                }
+            } else {
+                self.pinned_under = None;
+            }
+            self.apply_shared_size(window, cx);
 
             cx.notify();
+        }
+    }
+
+    fn remember_shared_size(&mut self, window: &Window, cx: &App) {
+        if !dock_size_is_shared(cx) {
+            return;
+        }
+        if let Some(entry) = self.active_panel_entry() {
+            self.shared_size = Some(
+                tool_window_bar::shared_dock_size(self.position, cx)
+                    .or(entry.size_state.size)
+                    .unwrap_or_else(|| entry.panel.default_size(window, cx)),
+            );
+        }
+    }
+
+    fn apply_shared_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !dock_size_is_shared(cx) {
+            return;
+        }
+        let Some(shared_size) = self.shared_size else {
+            return;
+        };
+        if self
+            .active_panel_entry()
+            .is_some_and(|entry| entry.size_state.size != Some(shared_size))
+        {
+            self.resize_active_panel(Some(shared_size), None, window, cx);
         }
     }
 
@@ -1149,9 +1298,10 @@ impl Dock {
     }
 
     fn should_resize_all_panels(&self, cx: &App) -> bool {
-        WorkspaceSettings::get_global(cx)
-            .resize_all_panels_in_dock
-            .contains(&self.position)
+        dock_size_is_shared(cx)
+            || WorkspaceSettings::get_global(cx)
+                .resize_all_panels_in_dock
+                .contains(&self.position)
     }
 
     fn resize_all_panels(
@@ -1185,6 +1335,16 @@ impl Dock {
                     cx,
                 ));
             }
+        }
+
+        if dock_size_is_shared(cx)
+            && let Some(size) = size
+        {
+            tool_window_bar::set_shared_dock_size(
+                self.position,
+                size.max(RESIZE_HANDLE_SIZE).round(),
+                cx,
+            );
         }
 
         let workspace = self.workspace.clone();
@@ -1260,69 +1420,113 @@ impl Dock {
 }
 
 impl Render for Dock {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch_context = Self::dispatch_context(cx);
-        if let Some(entry) = self.visible_entry() {
-            let position = self.position;
-            let create_resize_handle = || {
-                let handle = div()
-                    .id("resize-handle")
-                    .on_drag(DraggedDock(position), |dock, _, _, cx| {
+        let position = self.position;
+        let create_resize_handle = || {
+            let handle = div()
+                .id("resize-handle")
+                .on_drag(DraggedDock(position), |dock, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_| dock.clone())
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        cx.new(|_| dock.clone())
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|dock, e: &MouseUpEvent, window, cx| {
+                        if e.click_count == 2 {
+                            dock.reset_panel_sizes(window, cx);
+                            dock.workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace.serialize_workspace(window, cx);
+                                })
+                                .ok();
                             cx.stop_propagation();
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|dock, e: &MouseUpEvent, window, cx| {
-                            if e.click_count == 2 {
-                                dock.reset_panel_sizes(window, cx);
-                                dock.workspace
-                                    .update(cx, |workspace, cx| {
-                                        workspace.serialize_workspace(window, cx);
-                                    })
-                                    .ok();
-                                cx.stop_propagation();
-                            }
-                        }),
-                    )
-                    .occlude();
-                match self.position() {
-                    DockPosition::Left => deferred(
-                        handle
-                            .absolute()
-                            .right(-RESIZE_HANDLE_SIZE / 2.)
-                            .top(px(0.))
-                            .h_full()
-                            .w(RESIZE_HANDLE_SIZE)
-                            .cursor_col_resize(),
-                    ),
-                    DockPosition::Bottom => deferred(
-                        handle
-                            .absolute()
-                            .top(-RESIZE_HANDLE_SIZE / 2.)
-                            .left(px(0.))
-                            .w_full()
-                            .h(RESIZE_HANDLE_SIZE)
-                            .cursor_row_resize(),
-                    ),
-                    DockPosition::Right => deferred(
-                        handle
-                            .absolute()
-                            .top(px(0.))
-                            .left(-RESIZE_HANDLE_SIZE / 2.)
-                            .h_full()
-                            .w(RESIZE_HANDLE_SIZE)
-                            .cursor_col_resize(),
-                    ),
-                }
-            };
+                        }
+                    }),
+                )
+                .occlude();
+            match self.position() {
+                DockPosition::Left => deferred(
+                    handle
+                        .absolute()
+                        .right(-RESIZE_HANDLE_SIZE / 2.)
+                        .top(px(0.))
+                        .h_full()
+                        .w(RESIZE_HANDLE_SIZE)
+                        .cursor_col_resize(),
+                ),
+                DockPosition::Bottom => deferred(
+                    handle
+                        .absolute()
+                        .top(-RESIZE_HANDLE_SIZE / 2.)
+                        .left(px(0.))
+                        .w_full()
+                        .h(RESIZE_HANDLE_SIZE)
+                        .cursor_row_resize(),
+                ),
+                DockPosition::Right => deferred(
+                    handle
+                        .absolute()
+                        .top(px(0.))
+                        .left(-RESIZE_HANDLE_SIZE / 2.)
+                        .h_full()
+                        .w(RESIZE_HANDLE_SIZE)
+                        .cursor_col_resize(),
+                ),
+            }
+        };
 
+        // An undocked panel is drawn over the editor (and over the pinned panel the dock keeps in
+        // the layout) from inside the dock, so it stays in the dock's focus subtree.
+        let undocked_overlay = self.undocked_overlay_entry(cx).and_then(|entry| {
+            let size = self
+                .workspace
+                .upgrade()?
+                .read(cx)
+                .dock_size(self, window, cx)?;
+            let overlay_id = match position {
+                DockPosition::Left => "left-dock-undocked",
+                DockPosition::Bottom => "bottom-dock-undocked",
+                DockPosition::Right => "right-dock-undocked",
+            };
+            Some(deferred(
+                div()
+                    .id(overlay_id)
+                    .debug_selector(|| overlay_id.into())
+                    .occlude()
+                    .absolute()
+                    .map(|this| match position {
+                        DockPosition::Left => this.top_0().left_0().h_full().w(size).border_r_1(),
+                        DockPosition::Right => this.top_0().right_0().h_full().w(size).border_l_1(),
+                        DockPosition::Bottom => {
+                            this.bottom_0().left_0().w_full().h(size).border_t_1()
+                        }
+                    })
+                    .flex()
+                    .bg(cx.theme().colors().panel_background)
+                    .border_color(cx.theme().colors().border)
+                    .shadow_lg()
+                    .child(
+                        div().size_full().child(
+                            entry
+                                .panel
+                                .to_any()
+                                .cached(StyleRefinement::default().v_flex().size_full()),
+                        ),
+                    )
+                    .when(self.resizable(cx), |this| {
+                        this.child(create_resize_handle())
+                    }),
+            ))
+        });
+
+        if let Some(entry) = self.layout_entry(cx) {
             div()
                 .id("dock-panel")
                 .key_context(dispatch_context)
@@ -1356,14 +1560,45 @@ impl Render for Dock {
                                 .cached(StyleRefinement::default().v_flex().size_full()),
                         ),
                 )
-                .when(self.resizable(cx), |this| {
+                .group(PANEL_DROP_TARGET_GROUP)
+                .child(
+                    div()
+                        .invisible()
+                        .absolute()
+                        .inset_0()
+                        .bg(cx.theme().colors().drop_target_background)
+                        .group_drag_over::<DraggedPanelButton>(PANEL_DROP_TARGET_GROUP, |style| {
+                            style.visible()
+                        }),
+                )
+                .on_drop({
+                    // Not a `cx.listener`: moving the panel reads this dock.
+                    let workspace = self.workspace.clone();
+                    move |dragged: &DraggedPanelButton, window, cx| {
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                workspace.move_panel_to_dock(
+                                    dragged.panel.clone(),
+                                    position,
+                                    None,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .ok();
+                    }
+                })
+                .when(self.resizable(cx) && undocked_overlay.is_none(), |this| {
                     this.child(create_resize_handle())
                 })
+                .children(undocked_overlay)
         } else {
             div()
                 .id("dock-panel")
                 .key_context(dispatch_context)
                 .track_focus(&self.focus_handle(cx))
+                .when(undocked_overlay.is_some(), |this| this.size_full())
+                .children(undocked_overlay)
         }
     }
 }
@@ -1381,6 +1616,9 @@ impl PanelButtons {
 
 impl Render for PanelButtons {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if tool_window_bar::tool_window_bars_enabled(cx) {
+            return h_flex();
+        }
         let dock = self.dock.read(cx);
         let active_index = dock.active_panel_index;
         let is_open = dock.is_open;
@@ -1408,7 +1646,8 @@ impl Render for PanelButtons {
                     .log_err()?;
                 let name = entry.panel.persistent_name();
                 let panel = entry.panel.clone();
-                let supports_flexible = panel.supports_flexible_size(cx);
+                let supports_flexible =
+                    panel.supports_flexible_size(cx) && !dock_size_is_shared(cx);
                 let currently_flexible = panel.has_flexible_size(window, cx);
                 let dock_for_menu = dock_entity.clone();
                 let workspace_for_menu = workspace.clone();
@@ -1460,6 +1699,10 @@ impl Render for PanelButtons {
                                         has_position_entries = true;
                                     }
                                 }
+                                menu = tool_window_bar::add_view_mode_submenu(
+                                    menu.separator(),
+                                    panel.panel_key(),
+                                );
                                 if supports_flexible {
                                     if has_position_entries {
                                         menu = menu.separator();

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "parameters": "",
+  "projects": [
+    {
+      "path": "/repo/src/Api/Api.csproj",
+      "frameworks": [
+        {
+          "framework": "net10.0",
+          "topLevelPackages": [
+            { "id": "Newtonsoft.Json", "requestedVersion": "12.0.1", "resolvedVersion": "12.0.1" },
+            { "id": "Serilog", "requestedVersion": "3.1.1", "resolvedVersion": "3.1.1" }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "/repo/src/Worker/Worker.csproj",
+      "frameworks": [
+        {
+          "framework": "net10.0",
+          "topLevelPackages": [
+            { "id": "Dapper", "requestedVersion": "2.1.35", "resolvedVersion": "2.1.35" },
+            { "id": "Serilog", "requestedVersion": "4.0.0", "resolvedVersion": "4.0.0" }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -40,6 +40,7 @@ use crate::{
 
 pub mod branch_diff;
 pub mod branch_picker;
+pub mod branch_popup;
 mod commit_context_menu;
 mod commit_modal;
 pub mod commit_tooltip;
@@ -73,15 +74,11 @@ pub fn init(cx: &mut App) {
 
     git_ui_core::set_branch_picker_builder(
         |workspace, repository, window, cx| {
-            let picker = git_picker::popover(
-                workspace,
-                repository,
-                git_picker::GitPickerTab::Branches,
-                gpui::rems(34.),
-                window,
-                cx,
-            );
-            cx.new(|cx| git_ui_core::GitPickerPopover::new(picker, cx))
+            let popup = cx.new(|cx| {
+                branch_popup::BranchPopup::new(workspace, repository, gpui::rems(34.), window, cx)
+            });
+            popup.focus_handle(cx).focus(window, cx);
+            cx.new(|cx| git_ui_core::GitPickerPopover::new(popup, cx))
         },
         cx,
     );
@@ -231,7 +228,80 @@ pub fn init(cx: &mut App) {
                     panel.pull(true, window, cx);
                 });
             });
+            workspace.register_action(|workspace, _: &git::UpdateProject, window, cx| {
+                let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+                    return;
+                };
+                panel.update(cx, |panel, cx| {
+                    panel.update_project(window, cx);
+                });
+            });
+            workspace.register_action(|workspace, _: &git::CommitAndPush, window, cx| {
+                let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+                    return;
+                };
+                panel.update(cx, |panel, cx| {
+                    panel.commit_and_push(window, cx);
+                });
+            });
         }
+        workspace.register_action(|workspace, _: &git::AbortOperation, _, cx| {
+            let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+                return;
+            };
+            panel.update(cx, |panel, cx| panel.finish_pending_operation(false, cx));
+        });
+        workspace.register_action(|workspace, _: &git::ContinueOperation, _, cx| {
+            let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+                return;
+            };
+            panel.update(cx, |panel, cx| panel.finish_pending_operation(true, cx));
+        });
+        workspace.register_action(|workspace, _: &git::NewBranch, window, cx| {
+            let Some(repo) = workspace.project().read(cx).active_repository(cx) else {
+                return;
+            };
+            branch_popup::open_new_branch_modal(workspace, repo, None, window, cx);
+        });
+        workspace.register_action(|workspace, _: &git::CheckoutRevision, window, cx| {
+            let Some(repo) = workspace.project().read(cx).active_repository(cx) else {
+                return;
+            };
+            branch_popup::open_revision_picker(
+                workspace,
+                repo,
+                branch_popup::RevisionPickerPurpose::Checkout,
+                window,
+                cx,
+            );
+        });
+        workspace.register_action(|workspace, _: &git::CompareFileWithRevision, window, cx| {
+            let Some(project_path) = workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+            else {
+                return;
+            };
+            let target = workspace
+                .project()
+                .read(cx)
+                .repositories(cx)
+                .values()
+                .find_map(|repo| {
+                    let repo_path = repo.read(cx).project_path_to_repo_path(&project_path, cx)?;
+                    Some((repo.clone(), repo_path))
+                });
+            let Some((repo, repo_path)) = target else {
+                return;
+            };
+            branch_popup::open_revision_picker(
+                workspace,
+                repo,
+                branch_popup::RevisionPickerPurpose::CompareFile(repo_path),
+                window,
+                cx,
+            );
+        });
         workspace.register_action(|workspace, action: &git::StashAll, window, cx| {
             let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
                 return;
@@ -334,8 +404,8 @@ pub fn init(cx: &mut App) {
                 },
             )
         });
-        workspace.register_action(|workspace, _: &git::RenameBranch, window, cx| {
-            rename_current_branch(workspace, window, cx);
+        workspace.register_action(|workspace, action: &git::RenameBranch, window, cx| {
+            rename_branch(workspace, action.branch.clone(), window, cx);
         });
         workspace.register_action(|workspace, _: &git::CreateTagAtHead, window, cx| {
             create_tag_at_head(workspace, window, cx);
@@ -669,31 +739,27 @@ impl Render for CreateTagModal {
     }
 }
 
-fn rename_current_branch(
+/// Opens the rename modal for `branch`, or for the current branch when `branch` is `None`.
+pub(crate) fn rename_branch(
     workspace: &mut Workspace,
+    branch: Option<String>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+    let Some(repo) = workspace.project().read(cx).active_repository(cx) else {
         return;
     };
-    let current_branch: Option<String> = panel.update(cx, |panel, cx| {
-        let repo = panel.active_repository.as_ref()?;
-        let repo = repo.read(cx);
-        repo.branch.as_ref().map(|branch| branch.name().to_string())
-    });
-
-    let Some(current_branch_name) = current_branch else {
-        return;
-    };
-
-    let repo = panel.read(cx).active_repository.clone();
-    let Some(repo) = repo else {
+    let Some(branch) = branch.or_else(|| {
+        repo.read(cx)
+            .branch
+            .as_ref()
+            .map(|branch| branch.name().to_string())
+    }) else {
         return;
     };
 
     workspace.toggle_modal(window, cx, |window, cx| {
-        RenameBranchModal::new(current_branch_name, repo, window, cx)
+        RenameBranchModal::new(branch, repo, window, cx)
     });
 }
 
@@ -1734,5 +1800,85 @@ mod view_commit_tests {
             })
             .expect("fake git state should exist");
         assert_eq!(tagged_commit, Some(selected_commit.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod rename_branch_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use project::{FakeFs, Project};
+    use serde_json::json;
+    use settings::SettingsStore;
+    use std::path::Path;
+    use theme::LoadThemes;
+    use util::path;
+    use workspace::MultiWorkspace;
+
+    #[gpui::test]
+    async fn test_rename_branch_action_renames_the_given_branch(cx: &mut TestAppContext) {
+        zlog::init_test();
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(LoadThemes::JustBase, cx);
+            language_model::init(cx);
+            editor::init(cx);
+            crate::init(cx);
+        });
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(path!("/project"), json!({ ".git": {}, "file.txt": "" }))
+            .await;
+        let dot_git = Path::new(path!("/project/.git"));
+        fs.insert_branches(dot_git, &["main", "feature"]);
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = GitPanel::new(workspace, window, cx);
+            workspace.add_panel(panel, window, cx);
+        });
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |_, window, cx| {
+            window.dispatch_action(
+                Box::new(git::RenameBranch {
+                    branch: Some("feature".into()),
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let modal = workspace
+            .update(cx, |workspace, cx| {
+                workspace.active_modal::<RenameBranchModal>(cx)
+            })
+            .expect("the rename modal opens");
+        assert_eq!(
+            modal.read_with(cx, |modal, _| modal.current_branch.clone()),
+            "feature"
+        );
+        modal.update_in(cx, |modal, window, cx| {
+            modal.editor.update(cx, |editor, cx| {
+                editor.set_text("feature-renamed", window, cx);
+            });
+            modal.confirm(&Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        let (branches, current_branch) = fs
+            .with_git_state(dot_git, false, |state| {
+                (state.branches.clone(), state.current_branch_name.clone())
+            })
+            .unwrap();
+        assert!(branches.contains("feature-renamed"));
+        assert!(!branches.contains("feature"));
+        assert_eq!(current_branch.as_deref(), Some("main"));
     }
 }

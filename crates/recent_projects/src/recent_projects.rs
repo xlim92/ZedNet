@@ -1,5 +1,6 @@
 mod dev_container_suggest;
 pub mod disconnected_overlay;
+mod project_groups;
 mod remote_connections;
 mod remote_servers;
 pub mod sidebar_recent_projects;
@@ -25,7 +26,8 @@ use fuzzy_nucleo::{
 };
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    Subscription, Task, TaskExt, WeakEntity, Window, actions, px,
+    MouseButton, MouseDownEvent, Pixels, Point, Subscription, Task, TaskExt, WeakEntity, Window,
+    actions, anchored, deferred, px,
 };
 
 use picker::{
@@ -33,6 +35,9 @@ use picker::{
     highlighted_match_with_paths::{HighlightedMatch, HighlightedMatchWithPaths},
 };
 use project::{Worktree, git_store::Repository};
+use project_groups::{
+    GroupId, GroupRow, GroupedProject, ProjectGroups, project_groups, update_project_groups,
+};
 pub use remote_connections::RemoteSettings;
 pub use remote_servers::RemoteServerProjects;
 use settings::{DefaultOpenBehavior, Settings, WorktreeId};
@@ -48,15 +53,21 @@ use util::{
     paths::{PathExt, PathStyle},
 };
 use workspace::{
-    HistoryManager, ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, RecentWorkspace,
-    SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
+    HistoryManager, ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, PathList,
+    RecentWorkspace, SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
     notifications::DetachAndPromptErr, with_active_or_new_workspace,
 };
 use zed_actions::{OpenDevContainer, OpenRecent, OpenRemote};
 
 actions!(
     recent_projects,
-    [ToggleActionsMenu, RemoveSelected, AddToWorkspace,]
+    [
+        ToggleActionsMenu,
+        RemoveSelected,
+        AddToWorkspace,
+        /// Creates a top-level group in the recent projects list.
+        NewProjectGroup,
+    ]
 );
 
 #[derive(Clone, Debug)]
@@ -95,15 +106,67 @@ enum ProjectPickerEntry {
     /// whether the picker was invoked for new-window behavior and whether this was a primary or
     /// secondary confirm.
     RecentProject(StringMatch),
+    /// The title of the project groups section, with a button that creates a group.
+    GroupsHeader,
+    /// Shown under `GroupsHeader` while there are no groups, telling how to make one.
+    GroupsHint,
+    /// A folder or a project of the user's project groups tree, listed above every other section.
+    Grouped(GroupRow),
+    /// The only row while the query editor is used to type a group name.
+    GroupName,
 }
 
 fn is_selectable_entry(entry: &ProjectPickerEntry) -> bool {
-    matches!(
+    !matches!(
         entry,
-        ProjectPickerEntry::OpenFolder { .. }
-            | ProjectPickerEntry::ProjectGroup(_)
-            | ProjectPickerEntry::RecentProject(_)
+        ProjectPickerEntry::Header(_)
+            | ProjectPickerEntry::GroupsHeader
+            | ProjectPickerEntry::GroupsHint
     )
+}
+
+/// What a group context menu or a drag in the recent projects picker acts on.
+#[derive(Clone, Debug)]
+enum GroupTarget {
+    Project(GroupedProject),
+    Group(GroupId),
+}
+
+#[derive(Clone)]
+struct DraggedGroupTarget {
+    target: GroupTarget,
+    label: SharedString,
+}
+
+impl Render for DraggedGroupTarget {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon = match self.target {
+            GroupTarget::Project(_) => IconName::Screen,
+            GroupTarget::Group(_) => IconName::Folder,
+        };
+        h_flex()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .elevation_2(cx)
+            .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+            .child(Label::new(self.label.clone()))
+    }
+}
+
+#[derive(Clone, Debug)]
+enum GroupNamingTarget {
+    NewGroup {
+        parent: Option<GroupId>,
+        project: Option<GroupedProject>,
+    },
+    Rename(GroupId),
+}
+
+/// While set, the query editor holds the name of a group being created or renamed.
+struct GroupNaming {
+    target: GroupNamingTarget,
+    name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +269,8 @@ pub(crate) fn default_open_in_new_window(cx: &App) -> bool {
 }
 
 pub fn init(cx: &mut App) {
+    project_groups::init(cx);
+
     #[cfg(target_os = "windows")]
     cx.on_action(|open_wsl: &zed_actions::wsl_actions::OpenFolderInWsl, cx| {
         let create_new_window = open_wsl
@@ -544,6 +609,7 @@ impl ModalView for RecentProjects {
     ) -> workspace::DismissDecision {
         let submenu_focused = self.picker.update(cx, |picker, cx| {
             picker.delegate.actions_menu_handle.is_focused(window, cx)
+                || picker.delegate.context_menu.is_some()
         });
         workspace::DismissDecision::Dismiss(!submenu_focused)
     }
@@ -570,7 +636,11 @@ impl RecentProjects {
             picker.delegate.focus_handle = picker_focus_handle;
         });
 
-        let mut subscriptions = vec![cx.subscribe(&picker, |_, _, _, cx| cx.emit(DismissEvent))];
+        let mut subscriptions = vec![
+            cx.subscribe(&picker, |_, _, _, cx| cx.emit(DismissEvent)),
+            // The group context menu is drawn by this view.
+            cx.observe(&picker, |_, _, cx| cx.notify()),
+        ];
 
         if style == ProjectPickerStyle::Popover {
             let picker_focus = picker.focus_handle(cx);
@@ -578,6 +648,7 @@ impl RecentProjects {
                 cx.on_focus_out(&picker_focus, window, |this, _, window, cx| {
                     let submenu_focused = this.picker.update(cx, |picker, cx| {
                         picker.delegate.actions_menu_handle.is_focused(window, cx)
+                            || picker.delegate.context_menu.is_some()
                     });
                     if !submenu_focused {
                         cx.emit(DismissEvent);
@@ -725,7 +796,42 @@ impl RecentProjects {
                 Some(ProjectPickerEntry::RecentProject(_)) => {
                     picker.delegate.delete_recent_project(ix, window, cx);
                 }
+                Some(ProjectPickerEntry::Grouped(GroupRow::Project { group, index, .. })) => {
+                    if let Some(key) = project_groups(cx)
+                        .project(*group, *index)
+                        .map(GroupedProject::key)
+                    {
+                        RecentProjectsDelegate::change_groups(picker, window, cx, |groups| {
+                            groups.remove_project(&key)
+                        });
+                    }
+                }
                 _ => {}
+            }
+        });
+    }
+
+    fn handle_new_project_group(
+        &mut self,
+        _: &NewProjectGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picker.update(cx, |picker, cx| {
+            let target = GroupNamingTarget::NewGroup {
+                parent: None,
+                project: None,
+            };
+            RecentProjectsDelegate::start_group_naming(picker, target, window, cx);
+        });
+    }
+
+    /// Escape leaves group naming instead of closing the picker.
+    fn handle_cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.update(cx, |picker, cx| {
+            if picker.delegate.group_naming.is_some() {
+                cx.stop_propagation();
+                RecentProjectsDelegate::stop_group_naming(picker, window, cx);
             }
         });
     }
@@ -765,12 +871,24 @@ impl Focusable for RecentProjects {
 
 impl Render for RecentProjects {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let context_menu =
+            self.picker
+                .read(cx)
+                .delegate
+                .context_menu
+                .as_ref()
+                .map(|(menu, position, _)| {
+                    deferred(anchored().position(*position).child(menu.clone())).with_priority(1)
+                });
         v_flex()
             .key_context("RecentProjects")
+            .capture_action(cx.listener(Self::handle_cancel))
             .on_action(cx.listener(Self::handle_toggle_open_menu))
             .on_action(cx.listener(Self::handle_remove_selected))
             .on_action(cx.listener(Self::handle_add_to_workspace))
+            .on_action(cx.listener(Self::handle_new_project_group))
             .child(self.picker.clone())
+            .children(context_menu)
     }
 }
 
@@ -787,6 +905,8 @@ pub struct RecentProjectsDelegate {
     focus_handle: FocusHandle,
     style: ProjectPickerStyle,
     actions_menu_handle: PopoverMenuHandle<ContextMenu>,
+    group_naming: Option<GroupNaming>,
+    context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
 }
 
 impl RecentProjectsDelegate {
@@ -812,6 +932,8 @@ impl RecentProjectsDelegate {
             focus_handle,
             style,
             actions_menu_handle: PopoverMenuHandle::default(),
+            group_naming: None,
+            context_menu: None,
         }
     }
 
@@ -842,6 +964,10 @@ impl RecentProjectsDelegate {
                 .is_some_and(|workspace| {
                     matches!(workspace.location, SerializedWorkspaceLocation::Remote(_))
                 }),
+            ProjectPickerEntry::GroupsHeader
+            | ProjectPickerEntry::GroupsHint
+            | ProjectPickerEntry::Grouped(_)
+            | ProjectPickerEntry::GroupName => false,
         }
     }
 }
@@ -854,7 +980,11 @@ impl PickerDelegate for RecentProjectsDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Search projects…".into()
+        match self.group_naming.as_ref().map(|naming| &naming.target) {
+            Some(GroupNamingTarget::NewGroup { .. }) => "Name of the new group…".into(),
+            Some(GroupNamingTarget::Rename(_)) => "New name of the group…".into(),
+            None => "Search projects…".into(),
+        }
     }
 
     fn match_count(&self) -> usize {
@@ -875,14 +1005,13 @@ impl PickerDelegate for RecentProjectsDelegate {
     }
 
     fn can_select(&self, ix: usize, _window: &mut Window, _cx: &mut Context<Picker<Self>>) -> bool {
-        matches!(
-            self.filtered_entries.get(ix),
-            Some(
-                ProjectPickerEntry::OpenFolder { .. }
-                    | ProjectPickerEntry::ProjectGroup(_)
-                    | ProjectPickerEntry::RecentProject(_)
-            )
-        )
+        self.filtered_entries
+            .get(ix)
+            .is_some_and(is_selectable_entry)
+    }
+
+    fn has_another_open_menu(&self, _window: &Window, _cx: &App) -> bool {
+        self.context_menu.is_some()
     }
 
     fn update_matches(
@@ -891,6 +1020,13 @@ impl PickerDelegate for RecentProjectsDelegate {
         _: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> gpui::Task<()> {
+        if let Some(naming) = &mut self.group_naming {
+            naming.name = query;
+            self.filtered_entries = vec![ProjectPickerEntry::GroupName];
+            self.selected_index = 0;
+            return Task::ready(());
+        }
+
         let query = query.trim_start();
         let match_options = StringMatchOptions {
             max_results: MaxResults::limit::<100>(),
@@ -947,7 +1083,25 @@ impl PickerDelegate for RecentProjectsDelegate {
 
         let recent_matches = match_strings(&recent_candidates, query, match_options);
 
+        let project_groups = project_groups(cx);
         let mut entries = Vec::new();
+        if project_groups.is_empty() {
+            // Without this the popover gives no hint that groups exist at all.
+            if is_empty_query && self.style == ProjectPickerStyle::Popover {
+                entries.push(ProjectPickerEntry::GroupsHeader);
+                entries.push(ProjectPickerEntry::GroupsHint);
+            }
+        } else {
+            let group_rows = if is_empty_query {
+                project_groups.rows(None)
+            } else {
+                project_groups.rows(Some(&project_groups.filter(query)))
+            };
+            if !group_rows.is_empty() {
+                entries.push(ProjectPickerEntry::GroupsHeader);
+                entries.extend(group_rows.into_iter().map(ProjectPickerEntry::Grouped));
+            }
+        }
 
         if !self.open_folders.is_empty() {
             let matched_folders: Vec<_> = if is_empty_query {
@@ -1027,15 +1181,97 @@ impl PickerDelegate for RecentProjectsDelegate {
             self.selected_index = self
                 .filtered_entries
                 .iter()
-                .position(|e| !matches!(e, ProjectPickerEntry::Header(_)))
+                .position(|e| {
+                    is_selectable_entry(e)
+                        && !matches!(e, ProjectPickerEntry::Grouped(GroupRow::Group { .. }))
+                })
+                .or_else(|| self.filtered_entries.iter().position(is_selectable_entry))
                 .unwrap_or(0);
         }
         self.snap_selection_to_first_non_header_match = true;
         Task::ready(())
     }
 
+    fn confirm_update_query(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<String> {
+        let naming = self.group_naming.as_ref()?;
+        let name = naming.name.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let target = naming.target.clone();
+        self.group_naming = None;
+        update_project_groups(cx, |groups| match target {
+            GroupNamingTarget::NewGroup { parent, project } => {
+                let group = groups.create_group(&name, parent);
+                if let Some(project) = project {
+                    groups.move_project(project, group);
+                }
+            }
+            GroupNamingTarget::Rename(group) => groups.rename_group(group, &name),
+        });
+        cx.defer_in(window, |picker, window, cx| {
+            picker.refresh_placeholder(window, cx)
+        });
+        Some(String::new())
+    }
+
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        match self.filtered_entries.get(self.selected_index) {
+        let entry = match self.filtered_entries.get(self.selected_index) {
+            Some(ProjectPickerEntry::Grouped(GroupRow::Group { id, .. })) => {
+                let id = *id;
+                update_project_groups(cx, |groups| groups.toggle_collapsed(id));
+                cx.defer_in(window, |picker, window, cx| {
+                    picker.delegate.snap_selection_to_first_non_header_match = false;
+                    picker.update_matches_with_options(
+                        picker.query(cx),
+                        ScrollBehavior::PreserveOffset,
+                        window,
+                        cx,
+                    );
+                });
+                return;
+            }
+            Some(ProjectPickerEntry::Grouped(GroupRow::Project { group, index, .. })) => {
+                let Some(project) = project_groups(cx).project(*group, *index).cloned() else {
+                    return;
+                };
+                let key = project.key();
+                let match_for = |candidate_id| StringMatch {
+                    candidate_id,
+                    score: 0.0,
+                    positions: Vec::new(),
+                    string: Default::default(),
+                };
+                if let Some(candidate_id) = self
+                    .window_project_groups
+                    .iter()
+                    .position(|window_key| window_key.matches_identity(&key))
+                {
+                    ProjectPickerEntry::ProjectGroup(match_for(candidate_id))
+                } else if let Some(candidate_id) = self
+                    .workspaces
+                    .iter()
+                    .position(|workspace| workspace.project_group_key().matches_identity(&key))
+                {
+                    ProjectPickerEntry::RecentProject(match_for(candidate_id))
+                } else {
+                    let location = match project.host {
+                        Some(host) => SerializedWorkspaceLocation::Remote(host),
+                        None => SerializedWorkspaceLocation::Local,
+                    };
+                    let paths = PathList::new(&project.paths);
+                    self.open_workspace(None, location, paths, secondary, window, cx);
+                    return;
+                }
+            }
+            Some(entry) => entry.clone(),
+            None => return,
+        };
+        match Some(&entry) {
             Some(ProjectPickerEntry::OpenFolder { index, .. }) => {
                 let Some(folder) = self.open_folders.get(*index) else {
                     return;
@@ -1272,21 +1508,8 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let show_icon = self.filtered_entries_include_remote_project();
                 let path_style = self.path_style_for_project_group(key, window, cx);
 
-                let mut path_start_offset = 0;
-                let (match_labels, path_highlights): (Vec<_>, Vec<_>) = paths
-                    .ordered_paths()
-                    .map(|p| p.compact())
-                    .map(|path| {
-                        let highlighted_text = highlights_for_path(
-                            path.as_ref(),
-                            path_style,
-                            &hit.positions,
-                            path_start_offset,
-                        );
-                        path_start_offset += highlighted_text.1.text.len();
-                        highlighted_text
-                    })
-                    .unzip();
+                let (match_labels, path_highlights) =
+                    highlighted_project_paths(paths.ordered_paths(), path_style, &hit.positions);
 
                 let highlighted_match = HighlightedMatchWithPaths {
                     prefix: None,
@@ -1360,7 +1583,10 @@ impl PickerDelegate for RecentProjectsDelegate {
                     )
                     .into_any_element();
 
-                Some(
+                let grouped_project = GroupedProject::from_key(key);
+                let label = grouped_project.display_name().into();
+                Some(Self::wrap_groupable_row(
+                    ix,
                     ListItem::new(ix)
                         .inset(true)
                         .toggle_state(selected)
@@ -1374,19 +1600,15 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 .when(show_icon, |this| {
                                     this.child(Icon::new(icon).color(Color::Muted))
                                 })
-                                .child({
-                                    let mut highlighted = highlighted_match;
-                                    if !self.render_paths {
-                                        highlighted.paths.clear();
-                                    }
-                                    highlighted.render(window, cx)
-                                })
+                                .child(self.render_project_label(highlighted_match, window, cx))
                                 .tooltip(Tooltip::text(tooltip_path)),
                         )
                         .end_slot(secondary_actions)
-                        .show_end_slot_on_hover()
-                        .into_any_element(),
-                )
+                        .show_end_slot_on_hover(),
+                    GroupTarget::Project(grouped_project),
+                    label,
+                    cx,
+                ))
             }
             ProjectPickerEntry::RecentProject(hit) => {
                 let workspace = self.workspaces.get(hit.candidate_id)?;
@@ -1412,21 +1634,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                     _ => ordered_paths.join("\n").into(),
                 };
 
-                let mut path_start_offset = 0;
-                let (match_labels, paths): (Vec<_>, Vec<_>) = identity_paths
-                    .ordered_paths()
-                    .map(|p| p.compact())
-                    .map(|path| {
-                        let highlighted_text = highlights_for_path(
-                            path.as_ref(),
-                            path_style,
-                            &hit.positions,
-                            path_start_offset,
-                        );
-                        path_start_offset += highlighted_text.1.text.len();
-                        highlighted_text
-                    })
-                    .unzip();
+                let (match_labels, paths) = highlighted_project_paths(
+                    identity_paths.ordered_paths(),
+                    path_style,
+                    &hit.positions,
+                );
 
                 let tooltip_title = if paths.len() > 1 {
                     "Add Folders to this Project"
@@ -1544,8 +1756,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                     SerializedWorkspaceLocation::Remote(options) => Some(options),
                 });
                 let show_icon = self.filtered_entries_include_remote_project();
+                let grouped_project = GroupedProject::from_key(&workspace.project_group_key());
+                let label = grouped_project.display_name().into();
 
-                Some(
+                Some(Self::wrap_groupable_row(
+                    ix,
                     ListItem::new(ix)
                         .toggle_state(selected)
                         .inset(true)
@@ -1560,13 +1775,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 .when(show_icon, |this| {
                                     this.child(Icon::new(icon).color(Color::Muted))
                                 })
-                                .child({
-                                    let mut highlighted = highlighted_match;
-                                    if !self.render_paths {
-                                        highlighted.paths.clear();
-                                    }
-                                    highlighted.render(window, cx)
-                                })
+                                .child(self.render_project_label(highlighted_match, window, cx))
                                 .tooltip(move |_, cx| {
                                     Tooltip::with_meta(
                                         primary_confirm_tooltip,
@@ -1577,7 +1786,233 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 }),
                         )
                         .end_slot(secondary_actions)
-                        .show_end_slot_on_hover()
+                        .show_end_slot_on_hover(),
+                    GroupTarget::Project(grouped_project),
+                    label,
+                    cx,
+                ))
+            }
+            ProjectPickerEntry::GroupsHeader => Some(
+                div()
+                    .id(("project-groups-header", ix))
+                    .drag_over::<DraggedGroupTarget>(|style, _, _, cx| {
+                        style.bg(cx.theme().colors().drop_target_background)
+                    })
+                    .on_drop(cx.listener(Self::drop_on_top_level))
+                    .child(
+                        ListSubHeader::new("Project Groups").inset(true).end_slot(
+                            IconButton::new("new_project_group", IconName::Plus)
+                                .icon_size(IconSize::Small)
+                                .tooltip(Tooltip::text("New Group"))
+                                .on_click(|_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.dispatch_action(NewProjectGroup.boxed_clone(), cx);
+                                })
+                                .into_any_element(),
+                        ),
+                    )
+                    .into_any_element(),
+            ),
+            ProjectPickerEntry::GroupsHint => Some(
+                div()
+                    .id(("project-groups-hint", ix))
+                    .px_3()
+                    .pb_1()
+                    .drag_over::<DraggedGroupTarget>(|style, _, _, cx| {
+                        style.bg(cx.theme().colors().drop_target_background)
+                    })
+                    .on_drop(cx.listener(Self::drop_on_top_level))
+                    .child(
+                        Label::new("Right-click a project → Move to Group, or drag it here")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .into_any_element(),
+            ),
+            ProjectPickerEntry::Grouped(GroupRow::Group {
+                id,
+                depth,
+                expanded,
+                positions,
+            }) => {
+                let name = project_groups(cx).group(*id)?.name.clone();
+                let group = *id;
+                let icon = if *expanded {
+                    IconName::FolderOpen
+                } else {
+                    IconName::Folder
+                };
+                let group_buttons = h_flex()
+                    .gap_0p5()
+                    .child(
+                        IconButton::new("new_subgroup", IconName::Plus)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("New Subgroup"))
+                            .on_click(cx.listener(move |picker, _, window, cx| {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                let target = GroupNamingTarget::NewGroup {
+                                    parent: Some(group),
+                                    project: None,
+                                };
+                                Self::start_group_naming(picker, target, window, cx);
+                            })),
+                    )
+                    .child(
+                        IconButton::new("group_actions", IconName::Ellipsis)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("Group Actions"))
+                            .on_click(cx.listener(move |picker, _, window, cx| {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                let position = window.mouse_position();
+                                picker.delegate.deploy_context_menu(
+                                    GroupTarget::Group(group),
+                                    position,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+                let row = ListItem::new(ix)
+                    .toggle_state(selected)
+                    .inset(true)
+                    .spacing(ListItemSpacing::Sparse)
+                    .indent_level(*depth)
+                    .indent_step_size(px(12.))
+                    .toggle(*expanded)
+                    .start_slot(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+                    .child(HighlightedLabel::new(name.clone(), positions.clone()))
+                    .end_slot(group_buttons)
+                    .show_end_slot_on_hover();
+                Some(Self::wrap_groupable_row(
+                    ix,
+                    row,
+                    GroupTarget::Group(*id),
+                    name.into(),
+                    cx,
+                ))
+            }
+            ProjectPickerEntry::Grouped(GroupRow::Project {
+                group,
+                index,
+                depth,
+                positions,
+            }) => {
+                let project = project_groups(cx).project(*group, *index)?.clone();
+                let key = project.key();
+                let path_style = self
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.project_group_key().matches_identity(&key))
+                    .map(|workspace| workspace.effective_path_style())
+                    .unwrap_or_else(PathStyle::local);
+
+                let (match_labels, paths) =
+                    highlighted_project_paths(project.paths.iter(), path_style, positions);
+                let highlighted_match = HighlightedMatchWithPaths {
+                    prefix: project
+                        .host
+                        .as_ref()
+                        .map(|host| SharedString::from(host.display_name())),
+                    match_label: HighlightedMatch::join(match_labels.into_iter(), ", "),
+                    paths,
+                    active: self.is_active_project_group(&key, cx),
+                };
+                let tooltip_path: SharedString = project
+                    .paths
+                    .iter()
+                    .map(|path| path.compact().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .into();
+                let icon = icon_for_remote_connection(project.host.as_ref());
+                let show_icon = self.filtered_entries_include_remote_project();
+
+                let remove_from_group = IconButton::new("remove_from_group", IconName::Close)
+                    .icon_size(IconSize::Small)
+                    .tooltip({
+                        let focus_handle = self.focus_handle.clone();
+                        move |_, cx| {
+                            Tooltip::for_action_in(
+                                "Remove from Group",
+                                &RemoveSelected,
+                                &focus_handle,
+                                cx,
+                            )
+                        }
+                    })
+                    .on_click(cx.listener(move |picker, _, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        Self::change_groups(picker, window, cx, |groups| {
+                            groups.remove_project(&key)
+                        });
+                    }));
+
+                let label = project.display_name().into();
+                let row = ListItem::new(ix)
+                    .toggle_state(selected)
+                    .inset(true)
+                    .spacing(ListItemSpacing::Sparse)
+                    .indent_level(*depth)
+                    .indent_step_size(px(12.))
+                    .child(
+                        h_flex()
+                            .id("grouped_project_info_container")
+                            .w_full()
+                            .min_w_0()
+                            .gap_2p5()
+                            .when(show_icon, |this| {
+                                this.child(Icon::new(icon).color(Color::Muted))
+                            })
+                            .child(self.render_project_label(highlighted_match, window, cx))
+                            .tooltip(Tooltip::text(tooltip_path)),
+                    )
+                    .end_slot(remove_from_group)
+                    .show_end_slot_on_hover();
+                Some(Self::wrap_groupable_row(
+                    ix,
+                    row,
+                    GroupTarget::Project(project),
+                    label,
+                    cx,
+                ))
+            }
+            ProjectPickerEntry::GroupName => {
+                let naming = self.group_naming.as_ref()?;
+                let name = naming.name.trim();
+                let label = if name.is_empty() {
+                    "Type a group name and press Enter (Escape cancels)".to_string()
+                } else {
+                    match &naming.target {
+                        GroupNamingTarget::Rename(_) => format!("Rename group to “{name}”"),
+                        GroupNamingTarget::NewGroup {
+                            parent: Some(parent),
+                            ..
+                        } => {
+                            let parent_name = project_groups(cx)
+                                .group(*parent)
+                                .map(|group| group.name.clone())
+                                .unwrap_or_default();
+                            format!("Create group “{name}” in “{parent_name}”")
+                        }
+                        GroupNamingTarget::NewGroup { parent: None, .. } => {
+                            format!("Create group “{name}”")
+                        }
+                    }
+                };
+                Some(
+                    ListItem::new(ix)
+                        .toggle_state(selected)
+                        .inset(true)
+                        .spacing(ListItemSpacing::Sparse)
+                        .start_slot(
+                            Icon::new(IconName::Folder)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(Label::new(label))
                         .into_any_element(),
                 )
             }
@@ -1669,6 +2104,18 @@ impl PickerDelegate for RecentProjectsDelegate {
                                         cx,
                                     )
                                 }
+                            }),
+                    )
+                    .child(
+                        ButtonLike::new("new_project_group")
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .debug_selector(|| "new-project-group".into())
+                                    .child(Label::new("New Project Group…")),
+                            )
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(NewProjectGroup.boxed_clone(), cx)
                             }),
                     )
                     .into_any(),
@@ -1898,6 +2345,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                                                 }
                                                 .boxed_clone(),
                                             )
+                                            .separator()
+                                            .action(
+                                                "New Project Group…",
+                                                NewProjectGroup.boxed_clone(),
+                                            )
                                     }
                                 }))
                             }
@@ -1981,6 +2433,34 @@ pub(crate) fn highlights_for_path(
     )
 }
 
+/// Splits a project's paths into folder name labels and full path labels (home shortened to `~`),
+/// mapping fuzzy match positions over their concatenation onto each part.
+fn highlighted_project_paths<'a>(
+    paths: impl Iterator<Item = &'a PathBuf>,
+    path_style: PathStyle,
+    match_positions: &Vec<usize>,
+) -> (Vec<HighlightedMatch>, Vec<HighlightedMatch>) {
+    let mut path_start_offset = 0;
+    paths
+        .map(|path| path.compact())
+        .map(|path| {
+            let highlighted_text = highlights_for_path(
+                path.as_ref(),
+                path_style,
+                match_positions,
+                path_start_offset,
+            );
+            path_start_offset += highlighted_text.1.text.len();
+            highlighted_text
+        })
+        .unzip()
+}
+
+/// Every path of a project on one line, for the popover's small path caption.
+fn project_path_line(paths: Vec<HighlightedMatch>) -> HighlightedMatch {
+    HighlightedMatch::join(paths.into_iter(), ", ")
+}
+
 fn move_project_group_to_new_window(key: &ProjectGroupKey, window: &mut Window, cx: &mut App) {
     if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
         let key = key.clone();
@@ -2030,6 +2510,319 @@ fn open_local_project(
 }
 
 impl RecentProjectsDelegate {
+    /// The modal lists each path on a line of its own; the narrow popover puts all of them on one
+    /// small line cut from the start, so the project folder at its end stays visible.
+    fn render_project_label(
+        &self,
+        mut highlighted: HighlightedMatchWithPaths,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        if self.render_paths {
+            return highlighted.render(window, cx).into_any_element();
+        }
+        let path_line = project_path_line(std::mem::take(&mut highlighted.paths));
+        v_flex()
+            .min_w_0()
+            .child(highlighted.render(window, cx))
+            .child(
+                HighlightedLabel::new(path_line.text, path_line.highlight_positions)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .single_line()
+                    .truncate_start(),
+            )
+            .into_any_element()
+    }
+
+    /// Applies a change to the project groups and rebuilds the list.
+    fn change_groups(
+        picker: &mut Picker<Self>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+        change: impl FnOnce(&mut ProjectGroups),
+    ) {
+        update_project_groups(cx, change);
+        picker.refresh(window, cx);
+    }
+
+    fn start_group_naming(
+        picker: &mut Picker<Self>,
+        target: GroupNamingTarget,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let name = match &target {
+            GroupNamingTarget::Rename(group) => project_groups(cx)
+                .group(*group)
+                .map(|group| group.name.clone())
+                .unwrap_or_default(),
+            GroupNamingTarget::NewGroup { .. } => String::new(),
+        };
+        picker.delegate.group_naming = Some(GroupNaming {
+            target,
+            name: name.clone(),
+        });
+        picker.set_query(&name, window, cx);
+        picker.refresh_placeholder(window, cx);
+        picker.refresh(window, cx);
+    }
+
+    fn stop_group_naming(
+        picker: &mut Picker<Self>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        picker.delegate.group_naming = None;
+        picker.set_query("", window, cx);
+        picker.refresh_placeholder(window, cx);
+        picker.refresh(window, cx);
+    }
+
+    fn on_picker(
+        picker: &WeakEntity<Picker<Self>>,
+        action: impl Fn(&mut Picker<Self>, &mut Window, &mut Context<Picker<Self>>) + 'static,
+    ) -> impl Fn(&mut Window, &mut App) + 'static {
+        let picker = picker.clone();
+        move |window, cx| {
+            picker
+                .update(cx, |picker, cx| action(picker, window, cx))
+                .log_err();
+        }
+    }
+
+    fn deploy_context_menu(
+        &mut self,
+        target: GroupTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let picker = cx.weak_entity();
+        let groups = project_groups(cx);
+        let group_paths = groups.group_paths();
+        let menu = match target {
+            GroupTarget::Project(project) => {
+                let current_group = groups.group_of(&project.key());
+                let move_targets: Vec<_> = group_paths
+                    .into_iter()
+                    .filter(|(group, _)| Some(*group) != current_group)
+                    .collect();
+                ContextMenu::build(window, cx, move |menu, _, _| {
+                    let submenu = {
+                        let picker = picker.clone();
+                        let project = project.clone();
+                        move |mut menu: ContextMenu,
+                              _: &mut Window,
+                              _: &mut Context<ContextMenu>| {
+                            for (group, path) in &move_targets {
+                                let group = *group;
+                                let project = project.clone();
+                                menu = menu.entry(
+                                    path.clone(),
+                                    None,
+                                    Self::on_picker(&picker, move |picker, window, cx| {
+                                        let project = project.clone();
+                                        Self::change_groups(picker, window, cx, |groups| {
+                                            groups.move_project(project, group)
+                                        });
+                                    }),
+                                );
+                            }
+                            if !move_targets.is_empty() {
+                                menu = menu.separator();
+                            }
+                            let project = project.clone();
+                            menu.entry(
+                                "New Group…",
+                                None,
+                                Self::on_picker(&picker, move |picker, window, cx| {
+                                    let target = GroupNamingTarget::NewGroup {
+                                        parent: None,
+                                        project: Some(project.clone()),
+                                    };
+                                    Self::start_group_naming(picker, target, window, cx);
+                                }),
+                            )
+                        }
+                    };
+                    menu.submenu("Move to Group", submenu)
+                        .when(current_group.is_some(), |menu| {
+                            let key = project.key();
+                            menu.entry(
+                                "Remove from Group",
+                                None,
+                                Self::on_picker(&picker, move |picker, window, cx| {
+                                    Self::change_groups(picker, window, cx, |groups| {
+                                        groups.remove_project(&key)
+                                    });
+                                }),
+                            )
+                        })
+                })
+            }
+            GroupTarget::Group(group) => {
+                let parent = groups.group(group).and_then(|group| group.parent);
+                let mut move_targets = Vec::new();
+                if parent.is_some() {
+                    move_targets.push((None, "Top Level".to_string()));
+                }
+                move_targets.extend(
+                    group_paths
+                        .into_iter()
+                        .filter(|(candidate, _)| {
+                            *candidate != group
+                                && Some(*candidate) != parent
+                                && !groups.is_descendant(*candidate, group)
+                        })
+                        .map(|(candidate, path)| (Some(candidate), path)),
+                );
+                ContextMenu::build(window, cx, move |menu, _, _| {
+                    let start_naming = |target: GroupNamingTarget| {
+                        Self::on_picker(&picker, move |picker, window, cx| {
+                            Self::start_group_naming(picker, target.clone(), window, cx);
+                        })
+                    };
+                    menu.entry(
+                        "New Subgroup…",
+                        None,
+                        start_naming(GroupNamingTarget::NewGroup {
+                            parent: Some(group),
+                            project: None,
+                        }),
+                    )
+                    .entry(
+                        "New Top-Level Group…",
+                        None,
+                        start_naming(GroupNamingTarget::NewGroup {
+                            parent: None,
+                            project: None,
+                        }),
+                    )
+                    .entry(
+                        "Rename…",
+                        None,
+                        start_naming(GroupNamingTarget::Rename(group)),
+                    )
+                    .when(!move_targets.is_empty(), |menu| {
+                        let picker = picker.clone();
+                        menu.submenu("Move to", move |mut menu, _, _| {
+                            for (new_parent, path) in &move_targets {
+                                let new_parent = *new_parent;
+                                menu = menu.entry(
+                                    path.clone(),
+                                    None,
+                                    Self::on_picker(&picker, move |picker, window, cx| {
+                                        Self::change_groups(picker, window, cx, |groups| {
+                                            groups.move_group(group, new_parent);
+                                        });
+                                    }),
+                                );
+                            }
+                            menu
+                        })
+                    })
+                    .separator()
+                    .entry(
+                        "Delete Group",
+                        None,
+                        Self::on_picker(&picker, move |picker, window, cx| {
+                            Self::change_groups(picker, window, cx, |groups| {
+                                groups.delete_group(group)
+                            });
+                        }),
+                    )
+                })
+            }
+        };
+
+        let subscription =
+            cx.subscribe_in(&menu, window, |picker, _, _: &DismissEvent, window, cx| {
+                picker.delegate.context_menu = None;
+                picker.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            });
+        let menu_focus = menu.focus_handle(cx);
+        // Set before moving focus, so the popover does not treat the menu as a click outside.
+        self.context_menu = Some((menu, position, subscription));
+        window.focus(&menu_focus, cx);
+        cx.notify();
+    }
+
+    /// A project dropped on the groups section header starts a new top-level group for it; a
+    /// dropped group moves to the top level.
+    fn drop_on_top_level(
+        picker: &mut Picker<Self>,
+        dragged: &DraggedGroupTarget,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        match dragged.target.clone() {
+            GroupTarget::Project(project) => {
+                let target = GroupNamingTarget::NewGroup {
+                    parent: None,
+                    project: Some(project),
+                };
+                Self::start_group_naming(picker, target, window, cx);
+            }
+            GroupTarget::Group(group) => Self::change_groups(picker, window, cx, |groups| {
+                groups.move_group(group, None);
+            }),
+        }
+    }
+
+    /// Adds the group context menu (right click) and drag and drop to a picker row.
+    fn wrap_groupable_row(
+        ix: usize,
+        row: ListItem,
+        target: GroupTarget,
+        label: SharedString,
+        cx: &mut Context<Picker<Self>>,
+    ) -> AnyElement {
+        let drop_group = match &target {
+            GroupTarget::Group(group) => Some(*group),
+            GroupTarget::Project(_) => None,
+        };
+        let dragged = DraggedGroupTarget {
+            target: target.clone(),
+            label,
+        };
+        div()
+            .id(("groupable-row", ix))
+            .debug_selector(move || format!("groupable-row-{ix}"))
+            // The picker confirms on right mouse up, but here right click opens the group menu.
+            .on_mouse_up(MouseButton::Right, |_, window, cx| {
+                cx.stop_propagation();
+                window.prevent_default();
+            })
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            .when_some(drop_group, |this, group| {
+                this.drag_over::<DraggedGroupTarget>(|style, _, _, cx| {
+                    style.bg(cx.theme().colors().drop_target_background)
+                })
+                .on_drop(cx.listener(
+                    move |picker, dragged: &DraggedGroupTarget, window, cx| {
+                        let dragged = dragged.target.clone();
+                        Self::change_groups(picker, window, cx, |groups| match dragged {
+                            GroupTarget::Project(project) => groups.move_project(project, group),
+                            GroupTarget::Group(dragged_group) => {
+                                groups.move_group(dragged_group, Some(group));
+                            }
+                        });
+                    },
+                ))
+            })
+            .child(row.on_secondary_mouse_down(cx.listener(
+                move |picker, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    picker
+                        .delegate
+                        .deploy_context_menu(target.clone(), event.position, window, cx);
+                },
+            )))
+            .into_any_element()
+    }
+
     fn open_recent_projects(
         &mut self,
         candidate_id: usize,
@@ -2037,20 +2830,39 @@ impl RecentProjectsDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        let Some(workspace) = self.workspace.upgrade() else {
-            return;
-        };
         let Some(candidate_workspace) = self.workspaces.get(candidate_id) else {
             return;
         };
-
-        let replace_current_window = self.create_new_window == secondary;
-        let candidate_workspace_id = candidate_workspace.workspace_id;
+        let candidate_workspace_id = Some(candidate_workspace.workspace_id);
         let candidate_workspace_location = candidate_workspace.location.clone();
         let candidate_workspace_paths = candidate_workspace.paths.clone();
+        self.open_workspace(
+            candidate_workspace_id,
+            candidate_workspace_location,
+            candidate_workspace_paths,
+            secondary,
+            window,
+            cx,
+        );
+    }
+
+    fn open_workspace(
+        &mut self,
+        candidate_workspace_id: Option<WorkspaceId>,
+        candidate_workspace_location: SerializedWorkspaceLocation,
+        candidate_workspace_paths: PathList,
+        secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let replace_current_window = self.create_new_window == secondary;
 
         workspace.update(cx, |workspace, cx| {
-            if workspace.database_id() == Some(candidate_workspace_id) {
+            if candidate_workspace_id.is_some() && workspace.database_id() == candidate_workspace_id
+            {
                 return;
             }
             match candidate_workspace_location {
@@ -2419,13 +3231,16 @@ impl RecentProjectsDelegate {
         !self.is_current_workspace(workspace.workspace_id, cx)
             && !self.is_in_current_window_groups(workspace)
             && !self.is_open_folder(workspace)
+            && !project_groups(cx).contains_project(&workspace.project_group_key())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
-    use gpui::{TestAppContext, UpdateGlobal, VisualTestContext};
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui::{Modifiers, TestAppContext, UpdateGlobal, VisualTestContext, point};
 
     use serde_json::json;
     use settings::SettingsStore;
@@ -3028,6 +3843,431 @@ mod tests {
             initial_window_count + 1,
             "open_local_project with create_new_window=true should open a new window"
         );
+    }
+
+    fn group_recent_project(cx: &mut VisualTestContext, index: usize) -> GroupedProject {
+        let project = GroupedProject::from_key(&recent_workspace(index).project_group_key());
+        cx.update(|_, cx| {
+            update_project_groups(cx, |groups| {
+                let work = groups.create_group("Work", None);
+                groups.move_project(project.clone(), work);
+            })
+        });
+        project
+    }
+
+    #[gpui::test]
+    fn grouped_projects_are_listed_first_and_left_out_of_recent_projects(cx: &mut TestAppContext) {
+        let (picker, cx) = build_picker(cx);
+        group_recent_project(cx, 3);
+        picker.update_in(cx, |picker, window, cx| picker.refresh(window, cx));
+
+        picker.update(cx, |picker, _| {
+            let entries = &picker.delegate.filtered_entries;
+            assert!(matches!(
+                entries.first(),
+                Some(ProjectPickerEntry::GroupsHeader)
+            ));
+            assert!(matches!(
+                entries.get(1),
+                Some(ProjectPickerEntry::Grouped(GroupRow::Group {
+                    depth: 0,
+                    expanded: true,
+                    ..
+                }))
+            ));
+            assert!(matches!(
+                entries.get(2),
+                Some(ProjectPickerEntry::Grouped(GroupRow::Project {
+                    depth: 1,
+                    ..
+                }))
+            ));
+            assert!(matches!(
+                entries.get(3),
+                Some(ProjectPickerEntry::Header(_))
+            ));
+            let recent: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ProjectPickerEntry::RecentProject(hit) => Some(hit.candidate_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(recent.len(), RECENT_PROJECT_COUNT - 1);
+            assert!(!recent.contains(&3));
+            assert_eq!(
+                picker.delegate.selected_index, 2,
+                "selection should land on a project, not on a group folder"
+            );
+        });
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.update_matches("project-03".to_string(), window, cx)
+        });
+        picker.update(cx, |picker, _| {
+            let entries = &picker.delegate.filtered_entries;
+            assert!(matches!(
+                entries.get(1),
+                Some(ProjectPickerEntry::Grouped(GroupRow::Group { .. }))
+            ));
+            assert!(matches!(
+                entries.get(2),
+                Some(ProjectPickerEntry::Grouped(GroupRow::Project { positions, .. }))
+                    if !positions.is_empty()
+            ));
+            assert!(
+                !entries
+                    .iter()
+                    .any(|entry| matches!(entry, ProjectPickerEntry::RecentProject(_)))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn confirming_a_group_toggles_it_and_keeps_it_selected(cx: &mut TestAppContext) {
+        let (picker, cx) = build_picker(cx);
+        group_recent_project(cx, 3);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.refresh(window, cx);
+            picker.set_selected_index(1, None, false, window, cx);
+            picker.delegate.confirm(false, window, cx);
+        });
+        cx.run_until_parked();
+
+        picker.update(cx, |picker, _| {
+            let entries = &picker.delegate.filtered_entries;
+            assert!(matches!(
+                entries.get(1),
+                Some(ProjectPickerEntry::Grouped(GroupRow::Group {
+                    expanded: false,
+                    ..
+                }))
+            ));
+            assert!(!entries.iter().any(|entry| matches!(
+                entry,
+                ProjectPickerEntry::Grouped(GroupRow::Project { .. })
+            )));
+            assert_eq!(picker.delegate.selected_index, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn group_names_are_typed_into_the_query_editor(cx: &mut TestAppContext) {
+        let (picker, cx) = build_picker(cx);
+        let project = GroupedProject::from_key(&recent_workspace(5).project_group_key());
+
+        picker.update_in(cx, |picker, window, cx| {
+            let target = GroupNamingTarget::NewGroup {
+                parent: None,
+                project: Some(project.clone()),
+            };
+            RecentProjectsDelegate::start_group_naming(picker, target, window, cx);
+            assert!(matches!(
+                picker.delegate.filtered_entries.as_slice(),
+                [ProjectPickerEntry::GroupName]
+            ));
+            picker.update_matches("  ".to_string(), window, cx);
+            assert_eq!(picker.delegate.confirm_update_query(window, cx), None);
+            picker.update_matches("  Backend ".to_string(), window, cx);
+            assert_eq!(
+                picker.delegate.confirm_update_query(window, cx),
+                Some(String::new())
+            );
+            assert!(picker.delegate.group_naming.is_none());
+        });
+
+        let group = picker.update(cx, |_, cx| {
+            let groups = project_groups(cx);
+            let group = groups.group_of(&project.key()).unwrap();
+            assert_eq!(groups.group(group).unwrap().name, "Backend");
+            group
+        });
+
+        picker.update_in(cx, |picker, window, cx| {
+            RecentProjectsDelegate::start_group_naming(
+                picker,
+                GroupNamingTarget::Rename(group),
+                window,
+                cx,
+            );
+            assert_eq!(picker.query(cx), "Backend");
+            RecentProjectsDelegate::stop_group_naming(picker, window, cx);
+            assert!(picker.delegate.group_naming.is_none());
+            assert_eq!(picker.query(cx), "");
+            assert!(matches!(
+                picker.delegate.filtered_entries.get(1),
+                Some(ProjectPickerEntry::Grouped(GroupRow::Group { .. }))
+            ));
+        });
+    }
+
+    fn build_popover(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Picker<RecentProjectsDelegate>>,
+        &mut VisualTestContext,
+    ) {
+        init_test(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut delegate = RecentProjectsDelegate::new(
+                WeakEntity::new_invalid(),
+                false,
+                cx.focus_handle(),
+                Vec::new(),
+                Vec::new(),
+                ProjectPickerStyle::Popover,
+            );
+            delegate.set_workspaces(recent_workspaces());
+            RecentProjects::new(delegate, None, 20., window, cx)
+        });
+        let picker = view.update_in(cx, |view, window, cx| {
+            view.picker.focus_handle(cx).focus(window, cx);
+            view.picker.clone()
+        });
+        draw(cx);
+        (picker, cx)
+    }
+
+    #[gpui::test]
+    fn popover_without_groups_offers_to_create_one(cx: &mut TestAppContext) {
+        let (picker, cx) = build_popover(cx);
+        picker.read_with(cx, |picker, _| {
+            assert!(matches!(
+                picker.delegate.filtered_entries.as_slice(),
+                [
+                    ProjectPickerEntry::GroupsHeader,
+                    ProjectPickerEntry::GroupsHint,
+                    ProjectPickerEntry::Header(_),
+                    ..
+                ]
+            ));
+        });
+
+        let new_group_item = cx
+            .debug_bounds("new-project-group")
+            .expect("popover footer should offer New Project Group");
+        cx.simulate_click(new_group_item.center(), Modifiers::default());
+        picker.read_with(cx, |picker, _| {
+            assert!(matches!(
+                picker.delegate.filtered_entries.as_slice(),
+                [ProjectPickerEntry::GroupName]
+            ));
+        });
+
+        cx.simulate_input("Backend");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+
+        picker.read_with(cx, |picker, cx| {
+            assert!(picker.delegate.group_naming.is_none());
+            assert_eq!(picker.query(cx), "");
+            assert!(matches!(
+                picker.delegate.filtered_entries.as_slice(),
+                [
+                    ProjectPickerEntry::GroupsHeader,
+                    ProjectPickerEntry::Grouped(GroupRow::Group { .. }),
+                    ProjectPickerEntry::Header(_),
+                    ..
+                ]
+            ));
+            let group_paths: Vec<_> = project_groups(cx)
+                .group_paths()
+                .into_iter()
+                .map(|(_, path)| path)
+                .collect();
+            assert_eq!(group_paths, ["Backend"]);
+        });
+    }
+
+    #[test]
+    fn popover_path_line_shortens_home_and_joins_folders() {
+        let home = util::paths::home_dir();
+        let backend = home.join("work/code/backend");
+        let frontend = home.join("work/code/frontend");
+
+        let (names, paths) = highlighted_project_paths(
+            [&backend, &frontend].into_iter(),
+            PathStyle::local(),
+            &Vec::new(),
+        );
+
+        assert_eq!(
+            names
+                .iter()
+                .map(|name| name.text.as_str())
+                .collect::<Vec<_>>(),
+            ["backend", "frontend"]
+        );
+        assert_eq!(
+            project_path_line(paths).text,
+            "~/work/code/backend, ~/work/code/frontend"
+        );
+    }
+
+    #[gpui::test]
+    fn popover_finds_projects_by_path_and_highlights_the_path(cx: &mut TestAppContext) {
+        let (picker, cx) = build_popover(cx);
+        let backend = util::paths::home_dir().join("work/code/backend");
+        picker.update_in(cx, |picker, window, cx| {
+            let paths = PathList::new(std::slice::from_ref(&backend));
+            let mut workspaces = recent_workspaces();
+            workspaces.push(RecentWorkspace {
+                workspace_id: WorkspaceId::from_i64(100),
+                location: SerializedWorkspaceLocation::Local,
+                paths: paths.clone(),
+                identity_paths: paths,
+                path_style: Some(PathStyle::local()),
+                timestamp: Utc::now(),
+            });
+            picker.delegate.set_workspaces(workspaces);
+            picker.update_matches("code/back".to_string(), window, cx);
+        });
+
+        picker.read_with(cx, |picker, _| {
+            let hits: Vec<_> = picker
+                .delegate
+                .filtered_entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ProjectPickerEntry::RecentProject(hit) => Some(hit),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(hits.len(), 1, "only the project under ~/work/code matches");
+            let workspace = &picker.delegate.workspaces[hits[0].candidate_id];
+            assert_eq!(workspace.paths.paths(), std::slice::from_ref(&backend));
+
+            let (_, paths) = highlighted_project_paths(
+                workspace.identity_paths.ordered_paths(),
+                PathStyle::local(),
+                &hits[0].positions,
+            );
+            let line = project_path_line(paths);
+            assert_eq!(line.text, "~/work/code/backend");
+            let highlighted: String = line
+                .highlight_positions
+                .iter()
+                .filter_map(|position| line.text.get(*position..)?.chars().next())
+                .collect();
+            assert_eq!(highlighted, "code/back");
+        });
+    }
+
+    /// Opens the picker the way the title bar does: through a `PopoverMenu`.
+    struct PopoverHost {
+        handle: PopoverMenuHandle<RecentProjects>,
+        opened: Rc<RefCell<Option<Entity<RecentProjects>>>>,
+    }
+
+    impl Render for PopoverHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let opened = self.opened.clone();
+            div().size_full().child(
+                PopoverMenu::new("recent-projects-test-popover")
+                    .with_handle(self.handle.clone())
+                    .menu(move |window, cx| {
+                        let recent_projects = RecentProjects::popover(
+                            WeakEntity::new_invalid(),
+                            Vec::new(),
+                            Some(false),
+                            cx.focus_handle(),
+                            window,
+                            cx,
+                        );
+                        recent_projects.update(cx, |recent_projects, cx| {
+                            recent_projects.picker.update(cx, |picker, cx| {
+                                picker.delegate.set_workspaces(recent_workspaces());
+                                picker.refresh(window, cx);
+                            })
+                        });
+                        *opened.borrow_mut() = Some(recent_projects.clone());
+                        Some(recent_projects)
+                    })
+                    .trigger(Button::new("recent-projects-test-trigger", "Projects")),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn right_click_and_drag_work_inside_the_popover(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (host, cx) = cx.add_window_view(|_, _| PopoverHost {
+            handle: PopoverMenuHandle::default(),
+            opened: Rc::default(),
+        });
+        group_recent_project(cx, 3);
+        draw(cx);
+        host.update_in(cx, |host, window, cx| host.handle.show(window, cx));
+        cx.run_until_parked();
+        draw(cx);
+
+        let (handle, picker) = host.read_with(cx, |host, cx| {
+            let recent_projects = host.opened.borrow().clone().expect("popover is open");
+            (host.handle.clone(), recent_projects.read(cx).picker.clone())
+        });
+        // [0] GroupsHeader, [1] group "Work", [2] project-03, [3] Header, [4] project-00, ...
+        for row in ["groupable-row-1", "groupable-row-4"] {
+            let bounds = cx.debug_bounds(row).expect("row is drawn");
+            cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(bounds.center(), MouseButton::Right, Modifiers::default());
+            draw(cx);
+            assert!(
+                handle.is_deployed(),
+                "right click must not close the popover"
+            );
+            picker.read_with(cx, |picker, _| {
+                assert!(picker.delegate.context_menu.is_some(), "{row} opens a menu");
+                assert!(
+                    matches!(
+                        picker.delegate.filtered_entries.get(1),
+                        Some(ProjectPickerEntry::Grouped(GroupRow::Group {
+                            expanded: true,
+                            ..
+                        }))
+                    ),
+                    "right click must not act as a click, which toggles the group"
+                );
+            });
+
+            cx.dispatch_action(menu::Cancel);
+            draw(cx);
+            assert!(
+                handle.is_deployed(),
+                "closing the group menu keeps the popover"
+            );
+            picker.read_with(cx, |picker, _| {
+                assert!(picker.delegate.context_menu.is_none());
+            });
+        }
+
+        let dragged_row = cx.debug_bounds("groupable-row-5").expect("row is drawn");
+        let group_row = cx.debug_bounds("groupable-row-1").expect("row is drawn");
+        cx.simulate_mouse_down(
+            dragged_row.center(),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            dragged_row.center() + point(px(0.), px(-8.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(group_row.center(), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(group_row.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(handle.is_deployed(), "dropping must not close the popover");
+        cx.update(|_, cx| {
+            let groups = project_groups(cx);
+            let group = groups.group_of(&recent_workspace(1).project_group_key());
+            assert_eq!(
+                group
+                    .and_then(|group| groups.group(group))
+                    .map(|group| group.name.as_str()),
+                Some("Work")
+            );
+        });
     }
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {

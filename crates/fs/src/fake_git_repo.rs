@@ -14,9 +14,9 @@ use git::{
     repository::{
         AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
         CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
-        GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
-        original_repo_path_from_common_dir,
+        GitAccess, GitOperation, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
+        PushOptions, RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree,
+        commit_hash_search_query, original_repo_path_from_common_dir,
     },
     stash::GitStash,
     status::{
@@ -90,6 +90,10 @@ pub struct FakeGitRepositoryState {
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
+    /// Returned by `recent_branches`, the most recent first.
+    pub recent_branches: Vec<SharedString>,
+    /// Git commands run by operations that only exist as commands here, e.g. `merge feature`.
+    pub git_commands: Vec<String>,
 }
 
 impl FakeGitRepositoryState {
@@ -123,6 +127,8 @@ impl FakeGitRepositoryState {
             stash_entries: Default::default(),
             fetches: Arc::default(),
             commit_template: None,
+            recent_branches: Vec::new(),
+            git_commands: Vec::new(),
         }
     }
 }
@@ -214,6 +220,16 @@ impl Drop for WaiterGuard {
             .lock()
             .waiters
             .retain(|waiter| waiter.id != self.id);
+    }
+}
+
+/// The ref git keeps while `operation` waits for conflicts to be resolved.
+fn pending_operation_head(operation: GitOperation) -> &'static str {
+    match operation {
+        GitOperation::Merge => "MERGE_HEAD",
+        GitOperation::Rebase => "REBASE_HEAD",
+        GitOperation::CherryPick => "CHERRY_PICK_HEAD",
+        GitOperation::Revert => "REVERT_HEAD",
     }
 }
 
@@ -505,7 +521,7 @@ impl GitRepository for FakeGitRepository {
                 ResetMode::Soft => {
                     state.head_contents = snapshot.head_contents;
                 }
-                ResetMode::Mixed => {
+                ResetMode::Mixed | ResetMode::Hard => {
                     state.head_contents = snapshot.head_contents;
                     state.index_contents = state.head_contents.clone();
                 }
@@ -1184,6 +1200,167 @@ impl GitRepository for FakeGitRepository {
             }
             state.branches_requiring_force_delete.remove(&name);
             Ok(())
+        })
+    }
+
+    fn checkout_revision(
+        &self,
+        revision: String,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, move |state| {
+            state
+                .git_commands
+                .push(format!("switch --detach {revision}"));
+            state.current_branch_name = None;
+            state.refs.insert("HEAD".into(), revision);
+            Ok(())
+        })
+    }
+
+    fn set_upstream(&self, branch: String, upstream: Option<String>) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, move |state| {
+            if !state.branches.contains(&branch) {
+                bail!("no such branch: {branch}");
+            }
+            match upstream {
+                Some(upstream) => {
+                    state.branch_upstreams.insert(
+                        branch,
+                        git::repository::Upstream {
+                            ref_name: format!("refs/remotes/{upstream}").into(),
+                            tracking: git::repository::UpstreamTracking::Tracked(
+                                git::repository::UpstreamTrackingStatus {
+                                    ahead: 0,
+                                    behind: 0,
+                                },
+                            ),
+                        },
+                    );
+                }
+                None => {
+                    state.branch_upstreams.remove(&branch);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn tags(&self) -> BoxFuture<'_, Result<Vec<SharedString>>> {
+        self.with_state_async(false, |state| {
+            let mut tags = state
+                .refs
+                .keys()
+                .filter_map(|ref_name| ref_name.strip_prefix("refs/tags/"))
+                .map(|tag| SharedString::from(tag.to_string()))
+                .collect::<Vec<_>>();
+            tags.sort();
+            Ok(tags)
+        })
+    }
+
+    fn recent_branches(&self, limit: usize) -> BoxFuture<'_, Result<Vec<SharedString>>> {
+        self.with_state_async(false, move |state| {
+            Ok(state.recent_branches.iter().take(limit).cloned().collect())
+        })
+    }
+
+    fn start_operation(
+        &self,
+        operation: GitOperation,
+        revision: String,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, move |state| {
+            state
+                .git_commands
+                .push(format!("{} {revision}", operation.subcommand()));
+            Ok(())
+        })
+    }
+
+    fn abort_operation(
+        &self,
+        operation: GitOperation,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, move |state| {
+            state
+                .git_commands
+                .push(format!("{} --abort", operation.subcommand()));
+            state.refs.remove(pending_operation_head(operation));
+            Ok(())
+        })
+    }
+
+    fn continue_operation(
+        &self,
+        operation: GitOperation,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, move |state| {
+            state
+                .git_commands
+                .push(format!("{} --continue", operation.subcommand()));
+            state.refs.remove(pending_operation_head(operation));
+            Ok(())
+        })
+    }
+
+    fn diff_revisions(
+        &self,
+        base: String,
+        head: Option<String>,
+        _cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<git::repository::CommitDiff>> {
+        self.with_state_async(true, move |state| {
+            state.git_commands.push(match head {
+                Some(head) => format!("diff {base} {head}"),
+                None => format!("diff {base}"),
+            });
+            Ok(git::repository::CommitDiff {
+                files: Vec::new(),
+                is_shallow_boundary: false,
+            })
+        })
+    }
+
+    fn update_branch(
+        &self,
+        remote: String,
+        remote_branch: String,
+        branch: String,
+        _askpass: AskPassDelegate,
+        _env: Arc<HashMap<String, String>>,
+        _cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
+        self.with_state_async(true, move |state| {
+            state
+                .git_commands
+                .push(format!("fetch {remote} {remote_branch}:{branch}"));
+            Ok(git::repository::RemoteCommandOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
+    }
+
+    fn update_project(
+        &self,
+        rebase: bool,
+        _askpass: AskPassDelegate,
+        _env: Arc<HashMap<String, String>>,
+        _cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
+        self.with_state_async(true, move |state| {
+            let strategy = if rebase { "--rebase" } else { "--no-rebase" };
+            state
+                .git_commands
+                .push(format!("pull {strategy} --autostash"));
+            Ok(git::repository::RemoteCommandOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+            })
         })
     }
 

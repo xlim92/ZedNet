@@ -16,7 +16,7 @@ use project::DisableAiSettings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{
-    DockPosition, DockSide, IntoGpui, LanguageModelParameters, LanguageModelSelection,
+    DockPosition, IntoGpui, LanguageModelParameters, LanguageModelSelection,
     NotifyWhenAgentWaiting, PlaySoundWhenAgentDone, RegisterSetting, Settings, SettingsContent,
     SettingsStore, SidebarDockPosition, SidebarSide, ThinkingBlockDisplay, ToolPermissionMode,
     update_settings_file, update_settings_file_with_completion,
@@ -45,8 +45,8 @@ pub const THREADS_LIST_MAX_WIDTH: Pixels = px(800.0);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PanelLayout {
     pub(crate) agent_dock: Option<DockPosition>,
-    pub(crate) project_panel_dock: Option<DockSide>,
-    pub(crate) outline_panel_dock: Option<DockSide>,
+    pub(crate) project_panel_dock: Option<DockPosition>,
+    pub(crate) outline_panel_dock: Option<DockPosition>,
     pub(crate) collaboration_panel_dock: Option<DockPosition>,
     pub(crate) git_panel_dock: Option<DockPosition>,
 }
@@ -54,16 +54,16 @@ pub struct PanelLayout {
 impl PanelLayout {
     const AGENT: Self = Self {
         agent_dock: Some(DockPosition::Left),
-        project_panel_dock: Some(DockSide::Right),
-        outline_panel_dock: Some(DockSide::Right),
+        project_panel_dock: Some(DockPosition::Right),
+        outline_panel_dock: Some(DockPosition::Right),
         collaboration_panel_dock: Some(DockPosition::Right),
         git_panel_dock: Some(DockPosition::Right),
     };
 
     const EDITOR: Self = Self {
         agent_dock: Some(DockPosition::Right),
-        project_panel_dock: Some(DockSide::Left),
-        outline_panel_dock: Some(DockSide::Left),
+        project_panel_dock: Some(DockPosition::Left),
+        outline_panel_dock: Some(DockPosition::Left),
         collaboration_panel_dock: Some(DockPosition::Left),
         git_panel_dock: Some(DockPosition::Left),
     };
@@ -2076,7 +2076,7 @@ mod tests {
             panic!("expected Custom, got {:?}", layout);
         };
         assert_eq!(user_layout.agent_dock, Some(DockPosition::Left));
-        assert_eq!(user_layout.project_panel_dock, Some(DockSide::Left));
+        assert_eq!(user_layout.project_panel_dock, Some(DockPosition::Left));
     }
 
     #[gpui::test]
@@ -2107,7 +2107,7 @@ mod tests {
         assert_eq!(original_user_layout.agent_dock, Some(DockPosition::Right));
         assert_eq!(
             original_user_layout.project_panel_dock,
-            Some(DockSide::Right)
+            Some(DockPosition::Right)
         );
         assert_eq!(original_user_layout.outline_panel_dock, None);
 
@@ -2136,7 +2136,7 @@ mod tests {
         assert_eq!(restored_user_layout.agent_dock, Some(DockPosition::Right));
         assert_eq!(
             restored_user_layout.project_panel_dock,
-            Some(DockSide::Right)
+            Some(DockPosition::Right)
         );
         assert_eq!(restored_user_layout.outline_panel_dock, None);
     }
@@ -2201,7 +2201,7 @@ mod tests {
                 .unwrap_or_default();
 
             assert_eq!(user_layout.agent_dock, Some(DockPosition::Left));
-            assert_eq!(user_layout.project_panel_dock, Some(DockSide::Right));
+            assert_eq!(user_layout.project_panel_dock, Some(DockPosition::Right));
             // Other fields weren't in user settings and didn't need changing.
             assert_eq!(user_layout.outline_panel_dock, None);
 
@@ -2270,8 +2270,8 @@ mod tests {
                 .unwrap_or_default();
 
             assert_eq!(user_layout.agent_dock, Some(DockPosition::Right));
-            assert_eq!(user_layout.project_panel_dock, Some(DockSide::Right));
-            assert_eq!(user_layout.outline_panel_dock, Some(DockSide::Left));
+            assert_eq!(user_layout.project_panel_dock, Some(DockPosition::Right));
+            assert_eq!(user_layout.outline_panel_dock, Some(DockPosition::Left));
             assert_eq!(
                 user_layout.collaboration_panel_dock,
                 Some(DockPosition::Left)
@@ -2289,7 +2289,7 @@ mod tests {
                 );
             };
             assert_eq!(user_layout.agent_dock, Some(DockPosition::Right));
-            assert_eq!(user_layout.project_panel_dock, Some(DockSide::Right));
+            assert_eq!(user_layout.project_panel_dock, Some(DockPosition::Right));
         });
     }
 }

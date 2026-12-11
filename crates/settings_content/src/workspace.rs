@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom, with_fallible_options};
 
 use crate::{
-    CenteredPaddingSettings, CommandAliasTarget, DelayMs, DockPosition, DockSide, InactiveOpacity,
+    CenteredPaddingSettings, CommandAliasTarget, DelayMs, DockPosition, InactiveOpacity,
     ShowIndentGuides, ShowScrollbar, serialize_optional_f32_with_two_decimal_places,
 };
 
@@ -176,6 +176,62 @@ pub struct WorkspaceSettingsContent {
     /// Whether the focused panel follows the mouse location
     /// Default: false
     pub focus_follows_mouse: Option<FocusFollowsMouse>,
+    /// Where to show the buttons that open dock panels.
+    ///
+    /// Default: status_bar
+    pub panel_buttons: Option<PanelButtonsPlacement>,
+    /// Whether every panel keeps its own size or all panels of a dock share one size.
+    ///
+    /// Default: per_panel
+    pub dock_size: Option<DockSizeMode>,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelButtonsPlacement {
+    /// Panel buttons are shown in the status bar.
+    #[default]
+    StatusBar,
+    /// Panel buttons are shown on vertical bars along the left and right window edges:
+    /// the top of the left bar holds the left dock, its bottom holds the bottom dock,
+    /// and the right bar holds the right dock.
+    ToolWindowBars,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DockSizeMode {
+    /// Every panel remembers its own width or height.
+    #[default]
+    PerPanel,
+    /// All panels of a dock share the dock's width (or height for the bottom dock).
+    PerDock,
 }
 
 #[with_fallible_options]
@@ -834,7 +890,7 @@ pub struct ProjectPanelSettingsContent {
     /// The position of project panel
     ///
     /// Default: right (Agentic layout), left (Classic layout)
-    pub dock: Option<DockSide>,
+    pub dock: Option<DockPosition>,
     // TODO
     pub title_tooltip_delay: Option<ProjectPanelTitleTooltipDelay>,
     /// Spacing between worktree entries in the project panel.

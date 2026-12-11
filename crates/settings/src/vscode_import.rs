@@ -233,6 +233,9 @@ impl VsCodeSettings {
             repl: None,
             server_url: None,
             session: None,
+            solution_explorer: None,
+            nuget_panel: None,
+            test_explorer: None,
             status_bar: self.status_bar_settings_content(),
             tab_bar: self.tab_bar_settings_content(),
             tab_switcher: None,
@@ -1122,6 +1125,8 @@ impl VsCodeSettings {
             }),
             zoomed_padding: None,
             focus_follows_mouse: None,
+            panel_buttons: None,
+            dock_size: None,
         }
     }
 

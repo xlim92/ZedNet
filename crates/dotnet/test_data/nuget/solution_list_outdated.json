@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "parameters": "--outdated",
+  "sources": [ "https://api.nuget.org/v3/index.json" ],
+  "projects": [
+    {
+      "path": "/repo/src/Api/Api.csproj",
+      "frameworks": [
+        {
+          "framework": "net10.0",
+          "topLevelPackages": [
+            { "id": "Newtonsoft.Json", "requestedVersion": "12.0.1", "resolvedVersion": "12.0.1", "latestVersion": "13.0.4" },
+            { "id": "Serilog", "requestedVersion": "3.1.1", "resolvedVersion": "3.1.1", "latestVersion": "4.3.0" }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "/repo/src/Worker/Worker.csproj",
+      "frameworks": [
+        {
+          "framework": "net10.0",
+          "topLevelPackages": [
+            { "id": "Serilog", "requestedVersion": "4.0.0", "resolvedVersion": "4.0.0", "latestVersion": "4.3.0" }
+          ]
+        }
+      ]
+    }
+  ]
+}

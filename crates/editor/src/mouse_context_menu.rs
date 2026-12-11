@@ -3,7 +3,7 @@ use crate::{
     EvaluateSelectedText, FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation,
     GoToTypeDefinition, Paste, Rename, RevealInFileManager, RunToCursor, SelectMode,
     SelectionEffects, SelectionExt, ToDisplayPoint, ToggleCodeActions,
-    actions::{Format, FormatSelections},
+    actions::{BlameHover, Format, FormatSelections},
     selections_collection::SelectionsCollection,
 };
 use gpui::prelude::FluentBuilder;
@@ -325,6 +325,12 @@ pub fn deploy_context_menu(
                     !has_git_repo,
                     "View File History",
                     Box::new(git::FileHistory),
+                )
+                .action_disabled_when(!has_git_repo, "Show Blame for Line", Box::new(BlameHover))
+                .action_disabled_when(
+                    !has_git_repo,
+                    "Annotate with Git Blame",
+                    Box::new(git::Blame),
                 );
             match focus {
                 Some(focus) => builder.context(focus),

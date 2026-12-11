@@ -7,11 +7,115 @@
 // custom settings, run `zed: open default settings` from the
 // command palette (cmd-shift-p / ctrl-shift-p)
 {
+  // Расширения, которые ставятся сами при первом запуске
+  "auto_install_extensions": {
+    "csharp": true,
+    "dockerfile": true,
+    "git-firefly": true,
+    "html": true,
+    "jetbrains-new-ui-icons": true,
+    "jetbrains-themes": true,
+    "lua": true,
+    "markdown-oxide": true,
+    "markdownlint": true,
+    "powershell": true,
+    "swift": true,
+    "tsgo": true,
+    "visual-studio-dark-theme": true,
+    "vue": true,
+    "xml": true
+  },
+  // Rider-режим: полосы иконок у краёв окна (слева сверху — левый док, слева снизу — нижний,
+  // справа — правый), иконки можно перетаскивать; View Mode Pinned/Undock — правый клик по иконке
+  "buffer_font_weight": 400.0,
+  "icon_theme": "JetBrains New UI Icons (Dark)",
+  "git": {
+    "auto_fetch": {
+      "enabled": false,
+      "all_remotes": true
+    },
+    // Автора строки не показывать на каждый клик: blame — по правому клику
+    // («Show Blame for Line» / «Annotate with Git Blame»)
+    "inline_blame": {
+      "enabled": false
+    }
+  },
+  "test_explorer": {
+    "dock": "left"
+  },
+  "panel_buttons": "tool_window_bars",
+  // Все панели одного дока одной ширины (у нижнего — высоты)
+  "dock_size": "per_dock",
+  // Markdown — одной вкладкой, по умолчанию редактор и превью рядом; ⌘⇧V переключает режимы
+  "markdown_preview": {
+    "view_mode": "split"
+  },
+  // Справа: Solution Explorer (вкладки Solution / Files, как в Rider), Git открывается поверх
+  "solution_explorer": {
+    "dock": "right"
+  },
+  // Project Panel не нужен: дерево файлов — во вкладке Files у Solution Explorer
+  "project_panel": {
+    "dock": "right",
+    "button": false,
+    "starts_open": false,
+    "hide_gitignore": false
+  },
+  "git_panel": {
+    "dock": "right",
+    "starts_open": false,
+    "tree_view": true
+  },
+  // Слева: скрываемая область, аналог левых окон Rider
+  "outline_panel": {
+    "button": false,
+    "dock": "left"
+  },
+  "agent": {
+    "dock": "left",
+    "favorite_models": [],
+    "model_parameters": []
+  },
+  "collaboration_panel": {
+    "dock": "right",
+    "button": false
+  },
+  // Снизу: терминал, вывод задач (сборка), отладчик
+  "terminal": {
+    "dock": "bottom"
+  },
+  "debugger": {
+    "dock": "bottom"
+  },
+  // Боковые области во всю высоту, нижняя только под редактором
+  "bottom_dock_layout": "contained",
+  // Каждый репозиторий в своём окне, окна собираются вкладками macOS
+  "default_open_behavior": "new_window",
+  "cli_default_open_behavior": "new_window",
+  "use_system_window_tabs": true,
+  "telemetry": {
+    "diagnostics": false,
+    "metrics": false,
+    "anthropic_retention": false
+  },
+  "base_keymap": "JetBrains",
   "ui_font_size": 16,
-  "buffer_font_size": 15,
+  "buffer_font_size": 13.0,
+  // Шрифт редактора как в Rider (встроен в форк: assets/fonts/jetbrains-mono)
+  "buffer_font_family": "JetBrains Mono",
+  // Межстрочный интервал 1.2 в Rider считается от собственной высоты строки JetBrains Mono (1.32),
+  // а в Zed — от размера шрифта: 1.2 × 1.32 ≈ 1.58
+  "buffer_line_height": { "custom": 1.58 },
+  // C#: цвета по смыслу от Roslyn (класс, namespace, переменная), как в Rider, поверх tree-sitter
+  "languages": {
+    "CSharp": {
+      "semantic_tokens": "combined"
+    }
+  },
   "theme": {
     "mode": "system",
-    "light": "One Light",
-    "dark": "One Dark",
+    "light": "Ayu Light",
+    // Схема Rider «Visual Studio Dark» (встроена в форк: assets/themes/visual_studio_dark_rider)
+    "dark": "Visual Studio Dark (Rider)",
   },
 }

@@ -5,9 +5,9 @@ use collections::HashMap;
 use gpui::{App, Subscription};
 use serde::Deserialize;
 pub use settings::{
-    AutosaveSetting, BottomDockLayout, EncodingDisplayOptions, InactiveOpacity,
-    PaneSplitDirectionHorizontal, PaneSplitDirectionVertical, RegisterSetting,
-    RestoreOnStartupBehavior, Settings,
+    AutosaveSetting, BottomDockLayout, DockSizeMode, EncodingDisplayOptions, InactiveOpacity,
+    PaneSplitDirectionHorizontal, PaneSplitDirectionVertical, PanelButtonsPlacement,
+    RegisterSetting, RestoreOnStartupBehavior, Settings,
 };
 use settings::{CommandAliasTarget, SettingsStore};
 
@@ -47,6 +47,8 @@ pub struct WorkspaceSettings {
     pub zoomed_padding: bool,
     pub window_decorations: settings::WindowDecorations,
     pub focus_follows_mouse: FocusFollowsMouse,
+    pub panel_buttons: PanelButtonsPlacement,
+    pub dock_size: DockSizeMode,
 }
 
 #[cfg(target_os = "macos")]
@@ -166,6 +168,8 @@ impl Settings for WorkspaceSettings {
                         .unwrap_or(250),
                 ),
             },
+            panel_buttons: workspace.panel_buttons.unwrap_or_default(),
+            dock_size: workspace.dock_size.unwrap_or_default(),
         }
     }
 }

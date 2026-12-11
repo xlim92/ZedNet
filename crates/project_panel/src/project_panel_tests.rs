@@ -12553,7 +12553,7 @@ async fn test_preserve_temporary_unfolded_active_index_on_blur_from_context_menu
 #[gpui::test]
 async fn test_context_menu_opens_at_mouse_position(cx: &mut gpui::TestAppContext) {
     init_test(cx);
-    let (panel, mut cx) = open_panel_with_files(3, DockSide::Left, cx).await;
+    let (panel, mut cx) = open_panel_with_files(3, settings::DockPosition::Left, cx).await;
     let cx = &mut cx;
 
     let mouse_position = point(px(37.), px(83.));
@@ -12584,7 +12584,7 @@ async fn test_context_menu_opens_at_mouse_position(cx: &mut gpui::TestAppContext
 #[gpui::test]
 async fn test_context_menu_for_entry_in_upper_half_opens_downwards(cx: &mut gpui::TestAppContext) {
     init_test(cx);
-    let (panel, mut cx) = open_panel_with_files(3, DockSide::Left, cx).await;
+    let (panel, mut cx) = open_panel_with_files(3, settings::DockPosition::Left, cx).await;
     let cx = &mut cx;
 
     let entry_id =
@@ -12638,7 +12638,7 @@ async fn test_context_menu_for_entry_in_right_docked_panel_opens_leftwards(
     cx: &mut gpui::TestAppContext,
 ) {
     init_test(cx);
-    let (panel, mut cx) = open_panel_with_files(3, DockSide::Right, cx).await;
+    let (panel, mut cx) = open_panel_with_files(3, settings::DockPosition::Right, cx).await;
     let cx = &mut cx;
 
     let entry_id =
@@ -12681,7 +12681,7 @@ async fn test_context_menu_for_entry_in_lower_half_scrolls_into_view_and_opens_u
     cx: &mut gpui::TestAppContext,
 ) {
     init_test(cx);
-    let (panel, mut cx) = open_panel_with_files(200, DockSide::Left, cx).await;
+    let (panel, mut cx) = open_panel_with_files(200, settings::DockPosition::Left, cx).await;
     let cx = &mut cx;
 
     let entry_id = find_project_entry(&panel, "root/file_199.txt", cx)
@@ -12742,7 +12742,7 @@ async fn test_panel_keeps_focus_highlight_while_context_menu_is_deployed(
     cx: &mut gpui::TestAppContext,
 ) {
     init_test(cx);
-    let (panel, mut cx) = open_panel_with_files(3, DockSide::Left, cx).await;
+    let (panel, mut cx) = open_panel_with_files(3, settings::DockPosition::Left, cx).await;
     let cx = &mut cx;
 
     let entry_id =
@@ -12773,7 +12773,7 @@ async fn test_panel_keeps_focus_highlight_while_context_menu_is_deployed(
 
 async fn open_panel_with_files(
     file_count: usize,
-    dock: DockSide,
+    dock: settings::DockPosition,
     cx: &mut gpui::TestAppContext,
 ) -> (Entity<ProjectPanel>, VisualTestContext) {
     cx.update(|cx| {

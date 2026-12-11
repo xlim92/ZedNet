@@ -102,6 +102,16 @@
   // Layout mode of the bottom dock. Defaults to "contained"
   //   choices: contained, full, left_aligned, right_aligned
   "bottom_dock_layout": "contained",
+  // Where to show the buttons that open dock panels. Defaults to "status_bar"
+  //   choices: status_bar, tool_window_bars
+  // "tool_window_bars" shows vertical icon bars along the left and right window edges:
+  // the top of the left bar is the left dock, its bottom is the bottom dock,
+  // and the right bar is the right dock. Icons can be dragged between them.
+  "panel_buttons": "status_bar",
+  // Whether every panel keeps its own size or all panels of a dock share one size.
+  // Defaults to "per_panel"
+  //   choices: per_panel, per_dock
+  "dock_size": "per_panel",
   // The direction that you want to split panes horizontally. Defaults to "down"
   "pane_split_direction_horizontal": "down",
   // The direction that you want to split panes vertically. Defaults to "right"
@@ -132,6 +142,13 @@
     "heading_font_weight": 600,
     // Whether to automatically open Markdown files in the preview.
     "open_markdown_files_in_preview": false,
+    // How Markdown files are shown when opened:
+    // 1. A plain editor; the preview opens in its own tab:
+    //    "tab"
+    // 2. One tab that switches between the editor, the editor with the
+    //    preview on the right and the preview, starting with:
+    //    "editor", "split" or "preview"
+    "view_mode": "tab",
     // Whether to limit the width of the rendered markdown content. When
     // enabled, content is constrained to `max_width` and centered
     // horizontally within the preview pane.
@@ -1084,6 +1101,36 @@
     // Does not affect single-file views.
     "multi_buffer_hide_symbols": false,
   },
+  "solution_explorer": {
+    // Whether to show the Solution Explorer button when a .NET solution is open.
+    "button": true,
+    // Where to dock the Solution Explorer. Can be 'left', 'right' or 'bottom'.
+    "dock": "left",
+    // Default width of the Solution Explorer when docked to the left or right.
+    "default_width": 300,
+    // Default height of the Solution Explorer when docked to the bottom.
+    "default_height": 300,
+  },
+  "nuget_panel": {
+    // Whether to show the NuGet panel button when a .NET solution is open.
+    "button": true,
+    // Where to dock the NuGet panel. Can be 'left', 'right' or 'bottom'.
+    "dock": "bottom",
+    // Default width of the NuGet panel when docked to the left or right.
+    "default_width": 400,
+    // Default height of the NuGet panel when docked to the bottom.
+    "default_height": 300,
+  },
+  "test_explorer": {
+    // Whether to show the Unit Tests panel button when the .NET solution has test projects.
+    "button": true,
+    // Where to dock the Unit Tests panel. Can be 'left', 'right' or 'bottom'.
+    "dock": "bottom",
+    // Default width of the Unit Tests panel when docked to the left or right.
+    "default_width": 300,
+    // Default height of the Unit Tests panel when docked to the bottom.
+    "default_height": 300,
+  },
   "collaboration_panel": {
     // Whether to show the collaboration panel button in the status bar.
     "button": true,
@@ -1964,6 +2011,9 @@
       // How long to wait between automatic fetches, in seconds.
       // Only applies when auto fetch is enabled. (min: 15)
       "interval_secs": 60,
+      // Whether to fetch all remotes (`git fetch --all`) instead of only the
+      // default branch's remote and the current branch's upstream remote.
+      "all_remotes": false,
     },
   },
   // The list of custom Git hosting providers.

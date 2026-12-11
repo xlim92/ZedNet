@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="5c5b1a3e-2c53-4c1a-9a63-1b0f1f8c1d10" name="user@host 2026-12-10 12:00:00" runUser="user" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Times creation="2026-12-10T12:00:00.0000000+00:00" queuing="2026-12-10T12:00:00.0000000+00:00" start="2026-12-10T12:00:00.0000000+00:00" finish="2026-12-10T12:00:01.0000000+00:00" />
+  <TestSettings name="default" id="f0a5c6a9-0d0c-4c1b-9a4e-2f1e7f6c9a01">
+    <Deployment runDeploymentRoot="user_host_2026-12-10_12_00_00" />
+  </TestSettings>
+  <Results>
+    <UnitTestResult executionId="e1" testId="t1" testName="Calculator.Tests.CalculatorTests.Adds" computerName="host" duration="00:00:00.0201234" startTime="2026-12-10T12:00:00.0000000+00:00" endTime="2026-12-10T12:00:00.0200000+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="e1" />
+    <UnitTestResult executionId="e2" testId="t2" testName="Calculator.Tests.CalculatorTests.Divides(a: 1, b: 0)" computerName="host" duration="00:00:00.0050000" startTime="2026-12-10T12:00:00.0000000+00:00" endTime="2026-12-10T12:00:00.0050000+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Failed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="e2">
+      <Output>
+        <StdOut>dividing 1 by 0</StdOut>
+        <ErrorInfo>
+          <Message>System.DivideByZeroException : Attempted to divide by zero &amp; failed &lt;here&gt;.</Message>
+          <StackTrace>   at Calculator.Calculator.Divide(Int32 a, Int32 b) in /repo/src/Calculator/Calculator.cs:line 12&#xD;
+   at Calculator.Tests.CalculatorTests.Divides(Int32 a, Int32 b) in /repo/tests/Calculator.Tests/CalculatorTests.cs:line 27</StackTrace>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+    <UnitTestResult executionId="e3" testId="t3" testName="Calculator.Tests.CalculatorTests.Divides(a: 4, b: 2)" computerName="host" duration="00:00:00.0010000" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="e3" />
+    <UnitTestResult executionId="e4" testId="t4" testName="Calculator.Tests.CalculatorTests+Nested.Skipped" computerName="host" duration="00:00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="NotExecuted" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="e4">
+      <Output>
+        <ErrorInfo>
+          <Message>not ready</Message>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+    <UnitTestResult executionId="e5" testId="t5" testName="Multiplies" computerName="host" duration="00:00:01.5000000" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Failed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" resultType="DataDrivenTest">
+      <InnerResults>
+        <UnitTestResult executionId="e6" parentExecutionId="e5" testId="t5" testName="Multiplies (2,3)" computerName="host" duration="00:00:00.7500000" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" resultType="DataDrivenDataRow" />
+        <UnitTestResult executionId="e7" parentExecutionId="e5" testId="t5" testName="Multiplies (0,1)" computerName="host" duration="00:00:00.7500000" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Failed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" resultType="DataDrivenDataRow">
+          <Output>
+            <ErrorInfo>
+              <Message>Assert.AreEqual failed. Expected:&lt;1&gt;. Actual:&lt;0&gt;.</Message>
+            </ErrorInfo>
+          </Output>
+        </UnitTestResult>
+      </InnerResults>
+    </UnitTestResult>
+  </Results>
+  <TestDefinitions>
+    <UnitTest name="Calculator.Tests.CalculatorTests.Adds" storage="/repo/tests/calculator.tests/bin/debug/net10.0/calculator.tests.dll" id="t1">
+      <Execution id="e1" />
+      <TestMethod codeBase="/repo/tests/Calculator.Tests/bin/Debug/net10.0/Calculator.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner2/netcoreapp" className="Calculator.Tests.CalculatorTests" name="Adds" />
+    </UnitTest>
+    <UnitTest name="Calculator.Tests.CalculatorTests.Divides(a: 1, b: 0)" storage="/repo/tests/calculator.tests/bin/debug/net10.0/calculator.tests.dll" id="t2">
+      <Execution id="e2" />
+      <TestMethod codeBase="/repo/tests/Calculator.Tests/bin/Debug/net10.0/Calculator.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner2/netcoreapp" className="Calculator.Tests.CalculatorTests" name="Divides" />
+    </UnitTest>
+    <UnitTest name="Calculator.Tests.CalculatorTests.Divides(a: 4, b: 2)" storage="/repo/tests/calculator.tests/bin/debug/net10.0/calculator.tests.dll" id="t3">
+      <Execution id="e3" />
+      <TestMethod codeBase="/repo/tests/Calculator.Tests/bin/Debug/net10.0/Calculator.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner2/netcoreapp" className="Calculator.Tests.CalculatorTests" name="Divides" />
+    </UnitTest>
+    <UnitTest name="Calculator.Tests.CalculatorTests+Nested.Skipped" storage="/repo/tests/calculator.tests/bin/debug/net10.0/calculator.tests.dll" id="t4">
+      <Execution id="e4" />
+      <TestMethod codeBase="/repo/tests/Calculator.Tests/bin/Debug/net10.0/Calculator.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner2/netcoreapp" className="Calculator.Tests.CalculatorTests+Nested" name="Skipped" />
+    </UnitTest>
+    <UnitTest name="Multiplies" storage="/repo/tests/calculator.mstest/bin/debug/net10.0/calculator.mstest.dll" id="t5">
+      <Execution id="e5" />
+      <TestMethod codeBase="/repo/tests/Calculator.MSTest/bin/Debug/net10.0/Calculator.MSTest.dll" adapterTypeName="executor://mstestadapter/v2" className="Calculator.MSTest.MultiplyTests" name="Multiplies" />
+    </UnitTest>
+  </TestDefinitions>
+  <ResultSummary outcome="Failed">
+    <Counters total="5" executed="4" passed="2" failed="2" error="0" timeout="0" aborted="0" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="1" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
+  </ResultSummary>
+</TestRun>

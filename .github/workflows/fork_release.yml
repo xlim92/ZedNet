@@ -1,0 +1,124 @@
+# Builds the fork on GitHub-hosted runners and publishes a GitHub release.
+# Upstream bundling workflows need Zed's private runners and secrets, so they cannot run in a fork.
+name: Fork Release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  bundle_mac:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, x86_64]
+    # script/bundle-mac needs the macOS 26 SDK from Xcode 26.
+    runs-on: macos-26
+    timeout-minutes: 300
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Install Metal toolchain
+        # Since Xcode 26 the Metal compiler is a separate component.
+        run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+      - name: Bundle
+        run: ./script/bundle-mac ${{ matrix.arch }}-apple-darwin
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ZedNet-${{ matrix.arch }}.dmg
+          path: target/${{ matrix.arch }}-apple-darwin/release/ZedNet-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+
+  bundle_linux:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    steps:
+      - name: Free disk space
+        # A release build of Zed does not fit into the default free space of the runner.
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Checkout sources
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Install dependencies
+        run: ./script/linux
+      - name: Download WASI SDK
+        run: ./script/download-wasi-sdk
+      - name: Bundle
+        run: ./script/bundle-linux
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: zednet-linux-${{ matrix.arch }}.tar.gz
+          path: target/release/zednet-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  bundle_windows:
+    name: Windows x86_64
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - name: Enable long paths
+        run: git config --system core.longpaths true
+      - name: Checkout sources
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+      - name: Bundle
+        shell: pwsh
+        run: script/bundle-windows.ps1 -Architecture x86_64
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ZedNet-x86_64.exe
+          path: target/ZedNet-x86_64.exe
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [bundle_mac, bundle_linux, bundle_windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: gh release create "$TAG" dist/* --title "$TAG" --notes "ZedNet build $TAG"

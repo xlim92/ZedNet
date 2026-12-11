@@ -1,5 +1,6 @@
 use editor::{Editor, MultiBuffer};
-use gpui::{AnyElement, Entity, Modifiers};
+use gpui::{Action, AnyElement, Entity, Modifiers};
+use markdown_preview::markdown_editor_view::{MarkdownEditorView, MarkdownViewMode};
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
 use svg_preview::svg_preview_view::SvgPreviewView;
 use tabular_data_preview::TabularDataPreviewPane;
@@ -19,6 +20,9 @@ impl QuickActionBar {
         // workspace's focused item, so each pane's button reflects and
         // targets the content of the pane it belongs to.
         let active_item = self.active_item.as_ref()?;
+        if let Some(view) = active_item.downcast::<MarkdownEditorView>() {
+            return Some(render_markdown_view_mode_buttons(view, cx));
+        }
         let editor = active_item.act_as::<Editor>(cx);
 
         let preview_target = if let Some(editor) = &editor
@@ -131,4 +135,70 @@ impl QuickActionBar {
 
         Some(button.into_any_element())
     }
+}
+
+fn render_markdown_view_mode_buttons(
+    view: Entity<MarkdownEditorView>,
+    cx: &mut Context<QuickActionBar>,
+) -> AnyElement {
+    let current_mode = view.read(cx).mode();
+    let modes: [(MarkdownViewMode, &str, IconName, &str, &dyn Action); 3] = [
+        (
+            MarkdownViewMode::Editor,
+            "markdown-view-mode-editor",
+            IconName::FileTextOutlined,
+            "Editor Only",
+            &markdown_preview::ShowEditorOnly,
+        ),
+        (
+            MarkdownViewMode::Split,
+            "markdown-view-mode-split",
+            IconName::Split,
+            "Editor and Preview",
+            &markdown_preview::ShowEditorAndPreview,
+        ),
+        (
+            MarkdownViewMode::Preview,
+            "markdown-view-mode-preview",
+            IconName::Eye,
+            "Preview Only",
+            &markdown_preview::ShowPreviewOnly,
+        ),
+    ];
+    h_flex()
+        .gap_0p5()
+        .children(modes.map(|(mode, id, icon, title, action)| {
+            let action = action.boxed_clone();
+            IconButton::new(id, icon)
+                .icon_size(IconSize::Small)
+                .style(ButtonStyle::Subtle)
+                .toggle_state(mode == current_mode)
+                .tooltip(move |window, cx| {
+                    // The editor and the preview bind the cycling to different actions.
+                    let cycle_keys = ui::text_for_action(
+                        &markdown_preview::OpenPreview,
+                        window,
+                        cx,
+                    )
+                    .or_else(|| {
+                        ui::text_for_action(&markdown_preview::CloseAndReturnToEditor, window, cx)
+                    });
+                    match cycle_keys {
+                        Some(keys) => Tooltip::with_meta(
+                            title,
+                            Some(action.as_ref()),
+                            format!("{keys} to cycle the modes"),
+                            cx,
+                        ),
+                        None => Tooltip::for_action(title, action.as_ref(), cx),
+                    }
+                })
+                .on_click({
+                    let view = view.clone();
+                    move |_, window, cx| {
+                        view.update(cx, |view, cx| view.set_mode(mode, window, cx));
+                    }
+                })
+        }))
+        .into_any_element()
 }

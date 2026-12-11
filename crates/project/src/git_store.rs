@@ -41,9 +41,10 @@ use git::{
     repository::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
         CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
-        GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
-        PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
-        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        GitAccess, GitCommitTemplate, GitOperation, GitRepository, InitialGraphCommitData,
+        LogOrder, LogSource, PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode,
+        SearchCommitArgs, UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag,
+        is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -742,6 +743,9 @@ pub struct RepositoryId(pub u64);
 pub struct MergeDetails {
     pub merge_heads_by_conflicted_path: TreeMap<RepoPath, Vec<Option<SharedString>>>,
     pub message: Option<SharedString>,
+    /// A merge, rebase, cherry-pick or revert that stopped and waits to be continued or aborted.
+    /// Only known for local repositories.
+    pub pending_operation: Option<GitOperation>,
 }
 
 #[derive(Clone)]
@@ -6590,6 +6594,33 @@ pub fn proto_to_stash(entry: &proto::StashEntry) -> Result<StashEntry> {
     })
 }
 
+/// `heads` are the revisions of `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REBASE_HEAD` and
+/// `REVERT_HEAD`, in that order.
+fn pending_operation_from_heads(heads: &[Option<SharedString>]) -> Option<GitOperation> {
+    let is_set = |index: usize| heads.get(index).is_some_and(Option::is_some);
+    // A rebase replays commits and can stop on a merge commit, so it wins over a merge.
+    if is_set(2) {
+        Some(GitOperation::Rebase)
+    } else if is_set(0) {
+        Some(GitOperation::Merge)
+    } else if is_set(1) {
+        Some(GitOperation::CherryPick)
+    } else if is_set(3) {
+        Some(GitOperation::Revert)
+    } else {
+        None
+    }
+}
+
+fn local_repository_state(state: RepositoryState, operation: &str) -> Result<LocalRepositoryState> {
+    match state {
+        RepositoryState::Local(state) => Ok(state),
+        RepositoryState::Remote(_) => {
+            anyhow::bail!("{operation} is not supported in remote projects")
+        }
+    }
+}
+
 impl MergeDetails {
     async fn update(
         &mut self,
@@ -6612,6 +6643,7 @@ impl MergeDetails {
             .into_iter()
             .map(|opt| opt.map(SharedString::from))
             .collect::<Vec<_>>();
+        self.pending_operation = pending_operation_from_heads(&heads);
 
         let mut conflicts_changed = false;
 
@@ -7353,15 +7385,19 @@ impl Repository {
                     ..
                 }) => backend.reset(commit, reset_mode, environment).await,
                 RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                    let mode = match reset_mode {
+                        ResetMode::Soft => git_reset::ResetMode::Soft,
+                        ResetMode::Mixed => git_reset::ResetMode::Mixed,
+                        ResetMode::Hard => {
+                            anyhow::bail!("Hard reset is not supported in remote projects")
+                        }
+                    };
                     client
                         .request(proto::GitReset {
                             project_id: project_id.0,
                             repository_id: id.to_proto(),
                             commit,
-                            mode: match reset_mode {
-                                ResetMode::Soft => git_reset::ResetMode::Soft.into(),
-                                ResetMode::Mixed => git_reset::ResetMode::Mixed.into(),
-                            },
+                            mode: mode.into(),
                         })
                         .await?;
 
@@ -8932,6 +8968,15 @@ impl Repository {
     }
 
     fn auto_fetch(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        if ProjectSettings::get_global(cx).git.auto_fetch.all_remotes {
+            let fetch = self.fetch(FetchOptions::All, None, cx);
+            return cx.background_spawn(async move {
+                if let Err(error) = fetch.await? {
+                    log::debug!("auto-fetch failed: {error:#}");
+                }
+                Ok(())
+            });
+        }
         let default_branch = self.default_branch(true);
         let remotes = self.get_remotes(None, false);
         cx.spawn(async move |this, cx| {
@@ -10204,6 +10249,172 @@ impl Repository {
                 }
             },
         )
+    }
+
+    pub fn checkout_revision(&mut self, revision: String) -> oneshot::Receiver<Result<()>> {
+        self.send_job(
+            "checkout_revision",
+            Some(format!("git switch --detach {revision}").into()),
+            move |repo, _cx| async move {
+                let state = local_repository_state(repo, "Checking out a revision")?;
+                state
+                    .backend
+                    .checkout_revision(revision, state.environment)
+                    .await
+            },
+        )
+    }
+
+    pub fn set_upstream(
+        &mut self,
+        branch: String,
+        upstream: Option<String>,
+    ) -> oneshot::Receiver<Result<()>> {
+        let status = match &upstream {
+            Some(upstream) => format!("git branch --set-upstream-to {upstream} {branch}"),
+            None => format!("git branch --unset-upstream {branch}"),
+        };
+        self.send_job(
+            "set_upstream",
+            Some(status.into()),
+            move |repo, _cx| async move {
+                let state = local_repository_state(repo, "Changing the tracked branch")?;
+                state.backend.set_upstream(branch, upstream).await
+            },
+        )
+    }
+
+    pub fn tags(&mut self) -> oneshot::Receiver<Result<Vec<SharedString>>> {
+        self.send_job("tags", None, move |repo, _cx| async move {
+            let state = local_repository_state(repo, "Listing tags")?;
+            state.backend.tags().await
+        })
+    }
+
+    pub fn recent_branches(
+        &mut self,
+        limit: usize,
+    ) -> oneshot::Receiver<Result<Vec<SharedString>>> {
+        self.send_job("recent_branches", None, move |repo, _cx| async move {
+            match repo {
+                RepositoryState::Local(state) => state.backend.recent_branches(limit).await,
+                // The reflog is not shared with collaborators; there is just no Recent group.
+                RepositoryState::Remote(_) => Ok(Vec::new()),
+            }
+        })
+    }
+
+    pub fn start_operation(
+        &mut self,
+        operation: GitOperation,
+        revision: String,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.send_job(
+            "start_operation",
+            Some(format!("git {} {revision}", operation.subcommand()).into()),
+            move |repo, _cx| async move {
+                let state = local_repository_state(repo, operation.label())?;
+                state
+                    .backend
+                    .start_operation(operation, revision, state.environment)
+                    .await
+            },
+        )
+    }
+
+    pub fn abort_operation(&mut self, operation: GitOperation) -> oneshot::Receiver<Result<()>> {
+        self.send_job(
+            "abort_operation",
+            Some(format!("git {} --abort", operation.subcommand()).into()),
+            move |repo, _cx| async move {
+                let state = local_repository_state(repo, operation.label())?;
+                state
+                    .backend
+                    .abort_operation(operation, state.environment)
+                    .await
+            },
+        )
+    }
+
+    pub fn continue_operation(&mut self, operation: GitOperation) -> oneshot::Receiver<Result<()>> {
+        self.send_job(
+            "continue_operation",
+            Some(format!("git {} --continue", operation.subcommand()).into()),
+            move |repo, _cx| async move {
+                let state = local_repository_state(repo, operation.label())?;
+                state
+                    .backend
+                    .continue_operation(operation, state.environment)
+                    .await
+            },
+        )
+    }
+
+    pub fn update_branch(
+        &mut self,
+        remote: String,
+        remote_branch: String,
+        branch: String,
+        askpass: AskPassDelegate,
+    ) -> oneshot::Receiver<Result<RemoteCommandOutput>> {
+        self.send_job(
+            "update_branch",
+            Some(format!("git fetch {remote} {remote_branch}:{branch}").into()),
+            move |repo, cx| async move {
+                let state = local_repository_state(repo, "Updating a branch")?;
+                state
+                    .backend
+                    .update_branch(
+                        remote,
+                        remote_branch,
+                        branch,
+                        askpass,
+                        state.environment,
+                        cx,
+                    )
+                    .await
+            },
+        )
+    }
+
+    pub fn update_project(
+        &mut self,
+        rebase: bool,
+        askpass: AskPassDelegate,
+    ) -> oneshot::Receiver<Result<RemoteCommandOutput>> {
+        let strategy = if rebase { "--rebase" } else { "--no-rebase" };
+        self.send_job(
+            "update_project",
+            Some(format!("git pull {strategy} --autostash").into()),
+            move |repo, cx| async move {
+                let state = local_repository_state(repo, "Updating the project")?;
+                state
+                    .backend
+                    .update_project(rebase, askpass, state.environment, cx)
+                    .await
+            },
+        )
+    }
+
+    /// The changes from `base` to `head`, or to the working tree when `head` is `None`.
+    pub fn load_revision_diff(
+        &self,
+        base: String,
+        head: Option<String>,
+        cx: &App,
+    ) -> Task<Result<CommitDiff>> {
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.spawn(async move |cx| {
+            let _permit = object_read_limiter.acquire_arc().await;
+            let state = repository_state.await.map_err(|err| anyhow::anyhow!(err))?;
+            let state = local_repository_state(state, "Comparing revisions")?;
+            state
+                .backend
+                .diff_revisions(base, head, cx.clone())
+                .await
+                .map(decode_commit_diff)
+        })
     }
 
     pub fn check_for_pushed_commits(&mut self) -> oneshot::Receiver<Result<Vec<SharedString>>> {
@@ -12157,6 +12368,111 @@ mod tests {
             assert_eq!(map_blame(head, buffer_text, &[(1, 0..3)]), None);
             assert_eq!(map_blame(head, buffer_text, &[]), None);
         }
+    }
+
+    #[gpui::test]
+    async fn test_pending_operation_follows_the_operation_heads(cx: &mut TestAppContext) {
+        use util::path;
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({".git": {}, "README.md": "project"}),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        let repo = project
+            .read_with(cx, |project, cx| project.active_repository(cx))
+            .expect("repository exists");
+        let pending_operation =
+            |cx: &mut TestAppContext| repo.read_with(cx, |repo, _| repo.merge.pending_operation);
+        assert_eq!(pending_operation(cx), None);
+
+        let dot_git = Path::new(path!("/project/.git"));
+        for (head, operation) in [
+            ("MERGE_HEAD", GitOperation::Merge),
+            ("REBASE_HEAD", GitOperation::Rebase),
+            ("CHERRY_PICK_HEAD", GitOperation::CherryPick),
+            ("REVERT_HEAD", GitOperation::Revert),
+        ] {
+            fs.with_git_state(dot_git, true, |state| {
+                state.refs.insert(head.into(), "abc".into());
+            })
+            .expect("repository exists");
+            cx.run_until_parked();
+            assert_eq!(pending_operation(cx), Some(operation), "{head}");
+
+            repo.update(cx, |repo, _| repo.abort_operation(operation))
+                .await
+                .expect("job ran")
+                .expect("abort succeeded");
+            cx.run_until_parked();
+            assert_eq!(pending_operation(cx), None, "{head}");
+        }
+
+        let commands = fs
+            .with_git_state(dot_git, false, |state| state.git_commands.clone())
+            .expect("repository exists");
+        assert_eq!(
+            commands,
+            [
+                "merge --abort",
+                "rebase --abort",
+                "cherry-pick --abort",
+                "revert --abort"
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_auto_fetch_of_all_remotes(cx: &mut TestAppContext) {
+        use util::path;
+
+        init_test(cx);
+        cx.update(|cx| {
+            crate::trusted_worktrees::init(Default::default(), cx);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(
+                    r#"{"session":{"trust_all_worktrees":true},"git":{"auto_fetch":{"enabled":true,"interval_secs":15,"all_remotes":true}}}"#,
+                    cx,
+                ).expect("valid settings");
+            });
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({".git": {}, "README.md": "project"}),
+        )
+        .await;
+        let dot_git = Path::new(path!("/project/.git"));
+        fs.with_git_state(dot_git, true, |state| {
+            state.remotes = ["origin", "fork"]
+                .into_iter()
+                .map(|remote| (remote.to_owned(), String::new()))
+                .collect();
+        })
+        .expect("repository exists");
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        let fetches = fs
+            .with_git_state(dot_git, false, |state| state.fetches.clone())
+            .expect("repository exists");
+
+        cx.executor().advance_clock(Duration::from_secs(15));
+        cx.run_until_parked();
+        assert_eq!(*fetches.lock(), [FetchOptions::All]);
+
+        cx.executor().advance_clock(Duration::from_secs(15));
+        cx.run_until_parked();
+        assert_eq!(*fetches.lock(), [FetchOptions::All, FetchOptions::All]);
     }
 
     #[gpui::test]

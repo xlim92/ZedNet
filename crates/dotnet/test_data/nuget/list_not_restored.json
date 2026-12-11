@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "parameters": "",
+  "problems": [
+    {
+      "project": "/repo/src/Api/Api.csproj",
+      "level": "error",
+      "text": "No assets file was found for `/repo/src/Api/Api.csproj`. Please run restore before running this command."
+    }
+  ],
+  "projects": [
+    {
+      "path": "/repo/src/Api/Api.csproj"
+    }
+  ]
+}

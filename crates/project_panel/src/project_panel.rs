@@ -43,7 +43,7 @@ use rayon::slice::ParallelSliceMut;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{
-    DockSide, ProjectPanelEntrySpacing, Settings, SettingsStore, ShowDiagnostics, ShowIndentGuides,
+    ProjectPanelEntrySpacing, Settings, SettingsStore, ShowDiagnostics, ShowIndentGuides,
     update_settings_file,
 };
 use smallvec::SmallVec;
@@ -1387,10 +1387,18 @@ impl ProjectPanel {
         let opens_downwards = entry_bounds.center().y <= window.viewport_size().center().y;
         // The menu's anchored corner sits on the diagonally opposite corner of the entry.
         match (ProjectPanelSettings::get_global(cx).dock, opens_downwards) {
-            (DockSide::Left, true) => (entry_bounds.bottom_left(), Anchor::TopLeft),
-            (DockSide::Left, false) => (entry_bounds.origin, Anchor::BottomLeft),
-            (DockSide::Right, true) => (entry_bounds.bottom_right(), Anchor::TopRight),
-            (DockSide::Right, false) => (entry_bounds.top_right(), Anchor::BottomRight),
+            (settings::DockPosition::Left | settings::DockPosition::Bottom, true) => {
+                (entry_bounds.bottom_left(), Anchor::TopLeft)
+            }
+            (settings::DockPosition::Left | settings::DockPosition::Bottom, false) => {
+                (entry_bounds.origin, Anchor::BottomLeft)
+            }
+            (settings::DockPosition::Right, true) => {
+                (entry_bounds.bottom_right(), Anchor::TopRight)
+            }
+            (settings::DockPosition::Right, false) => {
+                (entry_bounds.top_right(), Anchor::BottomRight)
+            }
         }
     }
 
@@ -8303,23 +8311,16 @@ impl EventEmitter<PanelEvent> for ProjectPanel {}
 
 impl Panel for ProjectPanel {
     fn position(&self, _: &Window, cx: &App) -> DockPosition {
-        match ProjectPanelSettings::get_global(cx).dock {
-            DockSide::Left => DockPosition::Left,
-            DockSide::Right => DockPosition::Right,
-        }
+        ProjectPanelSettings::get_global(cx).dock.into()
     }
 
-    fn position_is_valid(&self, position: DockPosition) -> bool {
-        matches!(position, DockPosition::Left | DockPosition::Right)
+    fn position_is_valid(&self, _: DockPosition) -> bool {
+        true
     }
 
     fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
         settings::update_settings_file(self.fs.clone(), cx, move |settings, _| {
-            let dock = match position {
-                DockPosition::Left | DockPosition::Bottom => DockSide::Left,
-                DockPosition::Right => DockSide::Right,
-            };
-            settings.project_panel.get_or_insert_default().dock = Some(dock);
+            settings.project_panel.get_or_insert_default().dock = Some(position.into());
         });
     }
 

@@ -524,6 +524,11 @@ pub struct AutoFetchSettings {
     ///
     /// Default: 60
     pub interval_secs: u64,
+    /// Whether to fetch all remotes instead of only the default branch's remote and the
+    /// current branch's upstream remote.
+    ///
+    /// Default: false
+    pub all_remotes: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -810,6 +815,7 @@ impl Settings for ProjectSettings {
                 AutoFetchSettings {
                     enabled: auto_fetch.enabled.unwrap_or(false),
                     interval_secs: auto_fetch.interval_secs.unwrap_or(60).max(15),
+                    all_remotes: auto_fetch.all_remotes.unwrap_or(false),
                 }
             },
         };

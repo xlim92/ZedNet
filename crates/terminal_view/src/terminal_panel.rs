@@ -1303,7 +1303,14 @@ pub fn prepare_task_for_spawn(
     is_windows: bool,
 ) -> SpawnInTerminal {
     let builder = ShellBuilder::new(shell, is_windows);
-    let command_label = builder.command_label(task.command.as_deref().unwrap_or(""));
+    let command_with_args = task
+        .command
+        .iter()
+        .chain(&task.args)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let command_label = builder.command_label(&command_with_args);
     let (command, args) = builder.build_no_quote(task.command.clone(), &task.args);
 
     SpawnInTerminal {
@@ -1993,6 +2000,24 @@ mod tests {
                 interactive = if cfg!(windows) { "" } else { "-i " }
             ),
             "We want to show to the user the entire command spawned"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_prepare_task_with_args() {
+        let input = SpawnInTerminal {
+            command: Some("dotnet".to_string()),
+            args: vec!["build".to_string(), "App.slnx".to_string()],
+            ..SpawnInTerminal::default()
+        };
+
+        let result = prepare_task_for_spawn(&input, &Shell::System, false);
+
+        assert_eq!(
+            result.command_label,
+            format!("{} -i -c 'dotnet build App.slnx'", util::get_system_shell()),
+            "The label should show the arguments the command is spawned with"
         );
     }
 

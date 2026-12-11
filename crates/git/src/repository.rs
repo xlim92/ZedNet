@@ -648,6 +648,73 @@ pub enum ResetMode {
     /// Reset the branch pointer and index, leave worktree unchanged (this makes it look as though things that were
     /// committed are now unstaged).
     Mixed,
+    /// Reset the branch pointer, index and worktree, discarding all uncommitted changes to tracked files.
+    Hard,
+}
+
+/// A git command that applies other commits onto HEAD and can stop half-way on conflicts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GitOperation {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+impl GitOperation {
+    pub fn subcommand(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Merge => "Merge",
+            Self::Rebase => "Rebase",
+            Self::CherryPick => "Cherry-pick",
+            Self::Revert => "Revert",
+        }
+    }
+
+    /// Arguments that start the operation for `revision`, never prompting for a commit message.
+    fn start_args(self, revision: &str) -> Vec<&str> {
+        match self {
+            Self::Merge => vec!["merge", "--no-edit", revision],
+            Self::Rebase => vec!["rebase", revision],
+            Self::CherryPick => vec!["cherry-pick", revision],
+            Self::Revert => vec!["revert", "--no-edit", revision],
+        }
+    }
+}
+
+/// Branch names HEAD moved between, most recent first, parsed from `git reflog --format=%gs` output.
+pub fn parse_recent_branches(reflog: &str, limit: usize) -> Vec<SharedString> {
+    let mut recent = Vec::<SharedString>::new();
+    for line in reflog.lines() {
+        let Some(moving) = line.strip_prefix("checkout: moving from ") else {
+            continue;
+        };
+        let Some((from, to)) = moving.rsplit_once(" to ") else {
+            continue;
+        };
+        for name in [to, from] {
+            let name = name.trim();
+            if recent.len() >= limit {
+                return recent;
+            }
+            // Detached checkouts record a commit sha instead of a branch name.
+            let is_sha =
+                name.len() >= SHORT_SHA_LENGTH && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+            if !name.is_empty() && !is_sha && !recent.iter().any(|known| known == name) {
+                recent.push(SharedString::from(name.to_string()));
+            }
+        }
+    }
+    recent
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -869,6 +936,79 @@ pub trait GitRepository: Send + Sync {
         name: String,
         force: bool,
     ) -> BoxFuture<'_, Result<()>>;
+
+    /// Checks out `revision` (a tag, a commit or any other revision) with a detached HEAD.
+    fn checkout_revision(
+        &self,
+        revision: String,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    /// Sets the upstream of a local branch, or unsets it when `upstream` is `None`.
+    fn set_upstream(&self, branch: String, upstream: Option<String>) -> BoxFuture<'_, Result<()>>;
+
+    /// Tag names, the most recently created first.
+    fn tags(&self) -> BoxFuture<'_, Result<Vec<SharedString>>>;
+
+    /// Branches HEAD recently moved between, the most recent first, read from the HEAD reflog.
+    fn recent_branches(&self, limit: usize) -> BoxFuture<'_, Result<Vec<SharedString>>>;
+
+    /// Runs `git merge|rebase|cherry-pick|revert <revision>`.
+    fn start_operation(
+        &self,
+        operation: GitOperation,
+        revision: String,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    /// Runs `git <operation> --abort`.
+    fn abort_operation(
+        &self,
+        operation: GitOperation,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    /// Runs `git <operation> --continue`, keeping the prepared commit message.
+    fn continue_operation(
+        &self,
+        operation: GitOperation,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    /// The changes between two revisions (`git diff base head`), or between `base` and the
+    /// working tree when `head` is `None`.
+    fn diff_revisions(
+        &self,
+        base: String,
+        head: Option<String>,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<CommitDiff>>;
+
+    /// Fast-forwards a local branch that is not checked out from its remote counterpart
+    /// (`git fetch <remote> <remote_branch>:<branch>`).
+    fn update_branch(
+        &self,
+        remote: String,
+        remote_branch: String,
+        branch: String,
+        askpass: AskPassDelegate,
+        env: Arc<HashMap<String, String>>,
+        // This method takes an AsyncApp to ensure it's invoked on the main thread,
+        // otherwise git-credentials-manager won't work.
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>>;
+
+    /// Updates the current branch from its upstream, stashing local changes around the update
+    /// (`git pull --rebase|--no-rebase --autostash`).
+    fn update_project(
+        &self,
+        rebase: bool,
+        askpass: AskPassDelegate,
+        env: Arc<HashMap<String, String>>,
+        // This method takes an AsyncApp to ensure it's invoked on the main thread,
+        // otherwise git-credentials-manager won't work.
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>>;
 
     fn worktrees(&self) -> BoxFuture<'_, Result<Vec<Worktree>>>;
 
@@ -1398,6 +1538,91 @@ fn parse_remote_urls(stdout: &str) -> HashMap<String, String> {
     urls
 }
 
+/// Loads the old and new contents of every file in `git show|diff --raw -z` output.
+/// With `working_directory`, a file whose new side is not a blob is read from the working tree.
+async fn load_raw_diff_files(
+    git: &GitBinary,
+    raw_diff: &str,
+    working_directory: Option<&Path>,
+) -> Result<CommitDiff> {
+    let changes = parse_git_diff_raw(raw_diff);
+
+    let mut cat_file_process = git
+        .build_command(&["cat-file", "--batch=%(objectsize)"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting git cat-file process")?;
+
+    let mut files = Vec::<CommitFile>::new();
+    let stdin = cat_file_process
+        .stdin
+        .take()
+        .context("git cat-file process has no stdin")?;
+    let stdout = cat_file_process
+        .stdout
+        .take()
+        .context("git cat-file process has no stdout")?;
+    let mut stdin = BufWriter::with_capacity(512, stdin);
+    let mut stdout = BufReader::new(stdout);
+    let mut info_line = String::new();
+    let mut newline = [b'\0'];
+    for change in changes {
+        let change = change?;
+        let path = change.path;
+        // git-show outputs `/`-delimited paths even on Windows.
+        let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
+            continue;
+        };
+
+        let objects = [change.new_object, change.old_object];
+        let mut has_blobs = false;
+        for object in objects.iter().flatten() {
+            if object.kind == CommitDiffObjectKind::Blob {
+                stdin.write_all(object.oid.as_bytes()).await?;
+                stdin.write_all(b"\n").await?;
+                has_blobs = true;
+            }
+        }
+        if has_blobs {
+            stdin.flush().await?;
+        }
+
+        let [new_object, old_object] = objects;
+        let new_is_in_working_tree = new_object.is_none() && change.status != StatusCode::Deleted;
+        let mut new_object =
+            load_commit_object(new_object, &mut stdout, &mut info_line, &mut newline).await?;
+        let old_object =
+            load_commit_object(old_object, &mut stdout, &mut info_line, &mut newline).await?;
+        if new_is_in_working_tree && let Some(working_directory) = working_directory {
+            // `git diff <rev>` reports a zero object id for files that differ from the index.
+            let content = smol::fs::read(working_directory.join(rel_path.as_std_path()))
+                .await
+                .with_context(|| format!("reading {path} from the working tree"))?;
+            let is_binary = is_binary_content(&content)
+                || decode_byte_header(&content).1 == ByteContent::Binary;
+            new_object = Some(LoadedCommitObject { content, is_binary });
+        }
+        let is_binary = new_object.as_ref().is_some_and(|object| object.is_binary)
+            || old_object.as_ref().is_some_and(|object| object.is_binary);
+        let new_content = new_object.map(|object| object.content);
+        let old_content = old_object.map(|object| object.content);
+
+        files.push(CommitFile {
+            path: RepoPath(Arc::from(rel_path)),
+            old_content,
+            new_content,
+            is_binary,
+        })
+    }
+
+    Ok(CommitDiff {
+        files,
+        is_shallow_boundary: false,
+    })
+}
+
 impl GitRepository for RealGitRepository {
     fn path(&self) -> PathBuf {
         self.git_dir.clone()
@@ -1487,75 +1712,261 @@ impl GitRepository for RealGitRepository {
             );
 
             let show_stdout = String::from_utf8_lossy(&show_output.stdout);
-            let changes = parse_git_diff_raw(&show_stdout);
+            load_raw_diff_files(&git, &show_stdout, None).await
+        })
+        .boxed()
+    }
 
-            let mut cat_file_process = git
-                .build_command(&["cat-file", "--batch=%(objectsize)"])
-                .stdin(Stdio::piped())
+    fn diff_revisions(
+        &self,
+        base: String,
+        head: Option<String>,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<CommitDiff>> {
+        let git = self.git_binary();
+        let working_directory = self.working_directory.clone();
+        cx.background_spawn(async move {
+            let working_directory = match head {
+                Some(_) => None,
+                None => Some(
+                    working_directory
+                        .context("bare repositories do not have a working tree to diff")?,
+                ),
+            };
+            let mut args = vec![
+                "diff",
+                "-z",
+                "--no-renames",
+                "--raw",
+                "--no-abbrev",
+                base.as_str(),
+            ];
+            args.extend(head.as_deref());
+            args.push("--");
+            let diff_output = git
+                .build_command(&args)
+                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .spawn()
-                .context("starting git cat-file process")?;
-
-            let mut files = Vec::<CommitFile>::new();
-            let stdin = cat_file_process
-                .stdin
-                .take()
-                .context("git cat-file process has no stdin")?;
-            let stdout = cat_file_process
-                .stdout
-                .take()
-                .context("git cat-file process has no stdout")?;
-            let mut stdin = BufWriter::with_capacity(512, stdin);
-            let mut stdout = BufReader::new(stdout);
-            let mut info_line = String::new();
-            let mut newline = [b'\0'];
-            for change in changes {
-                let change = change?;
-                let path = change.path;
-                // git-show outputs `/`-delimited paths even on Windows.
-                let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
-                    continue;
-                };
-
-                let objects = [change.new_object, change.old_object];
-                let mut has_blobs = false;
-                for object in objects.iter().flatten() {
-                    if object.kind == CommitDiffObjectKind::Blob {
-                        stdin.write_all(object.oid.as_bytes()).await?;
-                        stdin.write_all(b"\n").await?;
-                        has_blobs = true;
-                    }
-                }
-                if has_blobs {
-                    stdin.flush().await?;
-                }
-
-                let [new_object, old_object] = objects;
-                let new_object =
-                    load_commit_object(new_object, &mut stdout, &mut info_line, &mut newline)
-                        .await?;
-                let old_object =
-                    load_commit_object(old_object, &mut stdout, &mut info_line, &mut newline)
-                        .await?;
-                let is_binary = new_object.as_ref().is_some_and(|object| object.is_binary)
-                    || old_object.as_ref().is_some_and(|object| object.is_binary);
-                let new_content = new_object.map(|object| object.content);
-                let old_content = old_object.map(|object| object.content);
-
-                files.push(CommitFile {
-                    path: RepoPath(Arc::from(rel_path)),
-                    old_content,
-                    new_content,
-                    is_binary,
-                })
-            }
-
-            Ok(CommitDiff {
-                files,
-                is_shallow_boundary: false,
-            })
+                .output()
+                .await
+                .context("starting git diff process")?;
+            anyhow::ensure!(
+                diff_output.status.success(),
+                "git diff failed: {}",
+                String::from_utf8_lossy(&diff_output.stderr)
+            );
+            let diff_stdout = String::from_utf8_lossy(&diff_output.stdout);
+            load_raw_diff_files(&git, &diff_stdout, working_directory.as_deref()).await
         })
+        .boxed()
+    }
+
+    fn checkout_revision(
+        &self,
+        revision: String,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git_binary = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                git_binary?
+                    .envs((*env).clone())
+                    .run(&["switch", "--detach", &revision])
+                    .await?;
+                anyhow::Ok(())
+            })
+            .boxed()
+    }
+
+    fn set_upstream(&self, branch: String, upstream: Option<String>) -> BoxFuture<'_, Result<()>> {
+        let git_binary = self.git_binary();
+        self.executor
+            .spawn(async move {
+                match upstream {
+                    Some(upstream) => {
+                        git_binary
+                            .run(&["branch", "--set-upstream-to", &upstream, &branch])
+                            .await?
+                    }
+                    None => {
+                        git_binary
+                            .run(&["branch", "--unset-upstream", &branch])
+                            .await?
+                    }
+                };
+                anyhow::Ok(())
+            })
+            .boxed()
+    }
+
+    fn tags(&self) -> BoxFuture<'_, Result<Vec<SharedString>>> {
+        let git_binary = self.git_binary();
+        self.executor
+            .spawn(async move {
+                let output = git_binary
+                    .run(&[
+                        "for-each-ref",
+                        "--sort=-creatordate",
+                        "--format=%(refname:strip=2)",
+                        "refs/tags",
+                    ])
+                    .await?;
+                Ok(output
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(|line| SharedString::from(line.to_string()))
+                    .collect())
+            })
+            .boxed()
+    }
+
+    fn recent_branches(&self, limit: usize) -> BoxFuture<'_, Result<Vec<SharedString>>> {
+        let git_binary = self.git_binary();
+        self.executor
+            .spawn(async move {
+                // A repository without commits has no HEAD reflog yet.
+                let output = git_binary
+                    .run(&["reflog", "show", "--format=%gs", "-n", "1000", "HEAD", "--"])
+                    .await
+                    .unwrap_or_default();
+                Ok(parse_recent_branches(&output, limit))
+            })
+            .boxed()
+    }
+
+    fn start_operation(
+        &self,
+        operation: GitOperation,
+        revision: String,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git_binary = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                git_binary?
+                    .envs((*env).clone())
+                    .run(&operation.start_args(&revision))
+                    .await?;
+                anyhow::Ok(())
+            })
+            .boxed()
+    }
+
+    fn abort_operation(
+        &self,
+        operation: GitOperation,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git_binary = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                git_binary?
+                    .envs((*env).clone())
+                    .run(&[operation.subcommand(), "--abort"])
+                    .await?;
+                anyhow::Ok(())
+            })
+            .boxed()
+    }
+
+    fn continue_operation(
+        &self,
+        operation: GitOperation,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git_binary = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let mut env = (*env).clone();
+                // `--continue` opens an editor for the commit message; keep the prepared one.
+                env.insert("GIT_EDITOR".to_string(), "true".to_string());
+                git_binary?
+                    .envs(env)
+                    .run(&[operation.subcommand(), "--continue"])
+                    .await?;
+                anyhow::Ok(())
+            })
+            .boxed()
+    }
+
+    fn update_branch(
+        &self,
+        remote: String,
+        remote_branch: String,
+        branch: String,
+        askpass: AskPassDelegate,
+        env: Arc<HashMap<String, String>>,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
+        let working_directory = self.command_directory();
+        let git_directory = self.path();
+        let executor = cx.background_executor().clone();
+        let git_binary_path = self.system_git_binary_path.clone();
+        let is_trusted = self.is_trusted();
+        // Note: Do not spawn this command on the background thread, it might pop open the credential helper
+        // which we want to block on.
+        async move {
+            let git_binary_path =
+                git_binary_path.context("git not found on $PATH, can't update the branch")?;
+            let git = GitBinary::new(
+                git_binary_path,
+                working_directory,
+                git_directory,
+                executor,
+                is_trusted,
+            );
+            let refspec = format!("{remote_branch}:{branch}");
+            git.run_remote_command(
+                Some(askpass),
+                &env,
+                &["fetch", &remote, &refspec],
+                |command| {
+                    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                },
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn update_project(
+        &self,
+        rebase: bool,
+        askpass: AskPassDelegate,
+        env: Arc<HashMap<String, String>>,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
+        let working_directory = self.working_directory.clone();
+        let git_directory = self.path();
+        let executor = cx.background_executor().clone();
+        let git_binary_path = self.system_git_binary_path.clone();
+        let is_trusted = self.is_trusted();
+        // Note: Do not spawn this command on the background thread, it might pop open the credential helper
+        // which we want to block on.
+        async move {
+            let git_binary_path =
+                git_binary_path.context("git not found on $PATH, can't update the project")?;
+            let working_directory = working_directory
+                .context("bare repositories do not have a working tree to update")?;
+            let git = GitBinary::new(
+                git_binary_path,
+                working_directory,
+                git_directory,
+                executor,
+                is_trusted,
+            );
+            let strategy = if rebase { "--rebase" } else { "--no-rebase" };
+            git.run_remote_command(
+                Some(askpass),
+                &env,
+                &["pull", strategy, "--autostash"],
+                |command| {
+                    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                },
+            )
+            .await
+        }
         .boxed()
     }
 
@@ -1571,6 +1982,7 @@ impl GitRepository for RealGitRepository {
             let mode_flag = match mode {
                 ResetMode::Mixed => "--mixed",
                 ResetMode::Soft => "--soft",
+                ResetMode::Hard => "--hard",
             };
 
             let output = git
@@ -7591,6 +8003,507 @@ mod tests {
             repo.has_filter_or_ident_attribute(repo_path("driver_named_set.txt"))
                 .await
                 .unwrap()
+        );
+    }
+
+    /// A repository on `main` with one commit, plus `feature` adding `feature.txt` on top of it.
+    fn repository_with_feature_branch(repo_dir: &Path) {
+        git_init_repo(repo_dir);
+        fs::write(repo_dir.join("file.txt"), "base\n").unwrap();
+        git_command(repo_dir, ["add", "file.txt"]);
+        git_command(repo_dir, ["commit", "-m", "base"]);
+        git_command(repo_dir, ["switch", "-c", "feature"]);
+        fs::write(repo_dir.join("feature.txt"), "feature\n").unwrap();
+        git_command(repo_dir, ["add", "feature.txt"]);
+        git_command(repo_dir, ["commit", "-m", "feature"]);
+        git_command(repo_dir, ["switch", "main"]);
+    }
+
+    fn open_repository(repo_dir: &Path, cx: &mut TestAppContext) -> RealGitRepository {
+        RealGitRepository::new(
+            &repo_dir.join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap()
+    }
+
+    fn commit_envs() -> Arc<HashMap<String, String>> {
+        Arc::new(test_commit_envs())
+    }
+
+    #[test]
+    fn test_parse_recent_branches() {
+        let reflog = "\
+commit: change
+checkout: moving from main to feature/login
+checkout: moving from 1a2b3c4d5e6f to main
+checkout: moving from feature/login to 1a2b3c4d5e6f
+checkout: moving from release to feature/login
+";
+        assert_eq!(
+            parse_recent_branches(reflog, 10),
+            ["feature/login", "main", "release"].map(SharedString::from)
+        );
+        assert_eq!(
+            parse_recent_branches(reflog, 1),
+            [SharedString::from("feature/login")]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_merge_branch_into_current(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        repository_with_feature_branch(&repo_dir);
+        fs::write(repo_dir.join("main.txt"), "main\n").unwrap();
+        git_command(&repo_dir, ["add", "main.txt"]);
+        git_command(&repo_dir, ["commit", "-m", "main"]);
+        let repo = open_repository(&repo_dir, cx);
+
+        repo.start_operation(GitOperation::Merge, "feature".into(), commit_envs())
+            .await
+            .unwrap();
+
+        assert!(repo_dir.join("feature.txt").exists());
+        assert_eq!(
+            git_command_output(&repo_dir, ["log", "-1", "--format=%P"])
+                .split_whitespace()
+                .count(),
+            2,
+            "a merge commit joins both branches"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_conflicting_merge_can_be_aborted_and_continued(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        repository_with_feature_branch(&repo_dir);
+        git_command(&repo_dir, ["switch", "feature"]);
+        fs::write(repo_dir.join("file.txt"), "feature side\n").unwrap();
+        git_command(&repo_dir, ["commit", "-am", "feature edit"]);
+        git_command(&repo_dir, ["switch", "main"]);
+        fs::write(repo_dir.join("file.txt"), "main side\n").unwrap();
+        git_command(&repo_dir, ["commit", "-am", "main edit"]);
+        let main_sha = git_command_output(&repo_dir, ["rev-parse", "HEAD"]);
+        let repo = open_repository(&repo_dir, cx);
+
+        assert!(
+            repo.start_operation(GitOperation::Merge, "feature".into(), commit_envs())
+                .await
+                .is_err(),
+            "the merge stops on the conflict"
+        );
+        assert!(repo_dir.join(".git/MERGE_HEAD").exists());
+
+        repo.abort_operation(GitOperation::Merge, commit_envs())
+            .await
+            .unwrap();
+        assert!(!repo_dir.join(".git/MERGE_HEAD").exists());
+        assert_eq!(
+            git_command_output(&repo_dir, ["rev-parse", "HEAD"]),
+            main_sha
+        );
+
+        assert!(
+            repo.start_operation(GitOperation::Merge, "feature".into(), commit_envs())
+                .await
+                .is_err()
+        );
+        fs::write(repo_dir.join("file.txt"), "resolved\n").unwrap();
+        git_command(&repo_dir, ["add", "file.txt"]);
+        repo.continue_operation(GitOperation::Merge, commit_envs())
+            .await
+            .unwrap();
+        assert!(!repo_dir.join(".git/MERGE_HEAD").exists());
+        assert_eq!(
+            git_command_output(&repo_dir, ["log", "-1", "--format=%P"])
+                .split_whitespace()
+                .count(),
+            2
+        );
+    }
+
+    #[gpui::test]
+    async fn test_rebase_current_branch_onto_another(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        repository_with_feature_branch(&repo_dir);
+        fs::write(repo_dir.join("main.txt"), "main\n").unwrap();
+        git_command(&repo_dir, ["add", "main.txt"]);
+        git_command(&repo_dir, ["commit", "-m", "main"]);
+        let main_sha = git_command_output(&repo_dir, ["rev-parse", "main"]);
+        git_command(&repo_dir, ["switch", "feature"]);
+        let repo = open_repository(&repo_dir, cx);
+
+        repo.start_operation(GitOperation::Rebase, "main".into(), commit_envs())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            git_command_output(&repo_dir, ["rev-parse", "HEAD~1"]),
+            main_sha
+        );
+        assert_eq!(
+            git_command_output(&repo_dir, ["branch", "--show-current"]),
+            "feature"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_conflicting_rebase_can_be_aborted(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        repository_with_feature_branch(&repo_dir);
+        fs::write(repo_dir.join("file.txt"), "main side\n").unwrap();
+        git_command(&repo_dir, ["commit", "-am", "main edit"]);
+        git_command(&repo_dir, ["switch", "feature"]);
+        fs::write(repo_dir.join("file.txt"), "feature side\n").unwrap();
+        git_command(&repo_dir, ["commit", "-am", "feature edit"]);
+        let feature_sha = git_command_output(&repo_dir, ["rev-parse", "HEAD"]);
+        let repo = open_repository(&repo_dir, cx);
+
+        assert!(
+            repo.start_operation(GitOperation::Rebase, "main".into(), commit_envs())
+                .await
+                .is_err()
+        );
+        assert!(repo_dir.join(".git/REBASE_HEAD").exists());
+
+        repo.abort_operation(GitOperation::Rebase, commit_envs())
+            .await
+            .unwrap();
+        assert!(!repo_dir.join(".git/rebase-merge").exists());
+        assert_eq!(
+            git_command_output(&repo_dir, ["rev-parse", "HEAD"]),
+            feature_sha
+        );
+    }
+
+    #[gpui::test]
+    async fn test_cherry_pick_and_revert_commits(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        repository_with_feature_branch(&repo_dir);
+        let feature_sha = git_command_output(&repo_dir, ["rev-parse", "feature"]);
+        let repo = open_repository(&repo_dir, cx);
+
+        repo.start_operation(GitOperation::CherryPick, feature_sha, commit_envs())
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("feature.txt")).unwrap(),
+            "feature\n"
+        );
+        assert_eq!(
+            git_command_output(&repo_dir, ["log", "-1", "--format=%s"]),
+            "feature"
+        );
+
+        let picked_sha = git_command_output(&repo_dir, ["rev-parse", "HEAD"]);
+        repo.start_operation(GitOperation::Revert, picked_sha, commit_envs())
+            .await
+            .unwrap();
+        assert!(!repo_dir.join("feature.txt").exists());
+        assert_eq!(
+            git_command_output(&repo_dir, ["log", "-1", "--format=%s"]),
+            "Revert \"feature\""
+        );
+    }
+
+    #[gpui::test]
+    async fn test_checkout_revision_detaches_head(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        repository_with_feature_branch(&repo_dir);
+        git_command(&repo_dir, ["tag", "v1.0", "feature"]);
+        let repo = open_repository(&repo_dir, cx);
+
+        repo.checkout_revision("v1.0".into(), commit_envs())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            git_command_output(&repo_dir, ["rev-parse", "HEAD"]),
+            git_command_output(&repo_dir, ["rev-parse", "feature"])
+        );
+        assert_eq!(
+            git_command_output(&repo_dir, ["branch", "--show-current"]),
+            "",
+            "HEAD is detached"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_tags_are_listed(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        repository_with_feature_branch(&repo_dir);
+        let repo = open_repository(&repo_dir, cx);
+        assert!(repo.tags().await.unwrap().is_empty());
+
+        git_command(&repo_dir, ["tag", "v1.0", "main"]);
+        git_command(&repo_dir, ["tag", "release/v2.0", "feature"]);
+
+        let mut tags = repo.tags().await.unwrap();
+        tags.sort();
+        assert_eq!(tags, ["release/v2.0", "v1.0"].map(SharedString::from));
+    }
+
+    #[gpui::test]
+    async fn test_recent_branches_come_from_the_reflog(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        repository_with_feature_branch(&repo_dir);
+        git_command(&repo_dir, ["switch", "-c", "release"]);
+        git_command(&repo_dir, ["switch", "feature"]);
+        let repo = open_repository(&repo_dir, cx);
+
+        assert_eq!(
+            repo.recent_branches(10).await.unwrap(),
+            ["feature", "release", "main"].map(SharedString::from)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_set_and_unset_upstream(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_remote_directory, clone_directory) =
+            clone_remote_repository_with_main_and_feature(temp_dir.path());
+        let repo = open_repository(&clone_directory, cx);
+
+        repo.set_upstream("main".into(), Some("origin/feature".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            git_command_output(
+                &clone_directory,
+                ["rev-parse", "--abbrev-ref", "main@{upstream}"]
+            ),
+            "origin/feature"
+        );
+
+        repo.set_upstream("main".into(), None).await.unwrap();
+        assert!(
+            git_command_output(&clone_directory, ["config", "--list"])
+                .lines()
+                .all(|line| !line.starts_with("branch.main.merge")),
+            "the upstream is gone"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_update_branch_without_checkout(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_remote_directory, clone_directory) =
+            clone_remote_repository_with_main_and_feature(temp_dir.path());
+        git_command(&clone_directory, ["branch", "feature", "origin/feature~1"]);
+        let seed_directory = temp_dir.path().join("seed");
+        let remote_feature_sha = git_command_output(&seed_directory, ["rev-parse", "feature"]);
+        let repo = open_repository(&clone_directory, cx);
+        let askpass = AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {});
+
+        repo.update_branch(
+            "origin".into(),
+            "feature".into(),
+            "feature".into(),
+            askpass,
+            commit_envs(),
+            cx.to_async(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            git_command_output(&clone_directory, ["rev-parse", "feature"]),
+            remote_feature_sha
+        );
+        assert_eq!(
+            git_command_output(&clone_directory, ["branch", "--show-current"]),
+            "main"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_update_project_stashes_local_changes(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_remote_directory, clone_directory) =
+            clone_remote_repository_with_main_and_feature(temp_dir.path());
+        let seed_directory = temp_dir.path().join("seed");
+        git_command(&seed_directory, ["switch", "main"]);
+        fs::write(seed_directory.join("remote.txt"), "remote").unwrap();
+        git_command(&seed_directory, ["add", "remote.txt"]);
+        git_command(&seed_directory, ["commit", "-m", "remote"]);
+        git_command(&seed_directory, ["push", "origin", "main"]);
+        fs::write(clone_directory.join("file.txt"), "local edit").unwrap();
+        let repo = open_repository(&clone_directory, cx);
+
+        for rebase in [true, false] {
+            let askpass = AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {});
+            repo.update_project(rebase, askpass, commit_envs(), cx.to_async())
+                .await
+                .unwrap();
+        }
+
+        assert!(clone_directory.join("remote.txt").exists());
+        assert_eq!(
+            fs::read_to_string(clone_directory.join("file.txt")).unwrap(),
+            "local edit"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reset_hard_discards_changes(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        repository_with_feature_branch(&repo_dir);
+        git_command(&repo_dir, ["switch", "feature"]);
+        fs::write(repo_dir.join("file.txt"), "dirty\n").unwrap();
+        let repo = open_repository(&repo_dir, cx);
+
+        repo.reset("HEAD~1".into(), ResetMode::Hard, commit_envs())
+            .await
+            .unwrap();
+
+        assert!(!repo_dir.join("feature.txt").exists());
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("file.txt")).unwrap(),
+            "base\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diff_revisions_between_branches_and_with_working_tree(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        repository_with_feature_branch(&repo_dir);
+        let repo = open_repository(&repo_dir, cx);
+
+        let diff = repo
+            .diff_revisions("main".into(), Some("feature".into()), cx.to_async())
+            .await
+            .unwrap();
+        let [file] = diff.files.as_slice() else {
+            panic!("expected one file, got {:?}", diff.files);
+        };
+        assert_eq!(file.path, repo_path("feature.txt"));
+        assert_eq!(file.old_content, None);
+        assert_eq!(file.new_content.as_deref(), Some(b"feature\n".as_slice()));
+
+        fs::write(repo_dir.join("file.txt"), "edited in the working tree\n").unwrap();
+        let diff = repo
+            .diff_revisions("feature".into(), None, cx.to_async())
+            .await
+            .unwrap();
+        let mut files = diff
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        files.sort();
+        assert_eq!(files, [repo_path("feature.txt"), repo_path("file.txt")]);
+        let edited = diff
+            .files
+            .iter()
+            .find(|file| file.path == repo_path("file.txt"))
+            .unwrap();
+        assert_eq!(edited.old_content.as_deref(), Some(b"base\n".as_slice()));
+        assert_eq!(
+            edited.new_content.as_deref(),
+            Some(b"edited in the working tree\n".as_slice())
+        );
+        let deleted = diff
+            .files
+            .iter()
+            .find(|file| file.path == repo_path("feature.txt"))
+            .unwrap();
+        assert_eq!(deleted.new_content, None);
+    }
+
+    #[gpui::test]
+    async fn test_branches_report_incoming_and_outgoing_commits(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_remote_directory, clone_directory) =
+            clone_remote_repository_with_main_and_feature(temp_dir.path());
+        let seed_directory = temp_dir.path().join("seed");
+        git_command(
+            &clone_directory,
+            ["branch", "--track", "feature", "origin/feature"],
+        );
+        git_command(&seed_directory, ["switch", "main"]);
+        for name in ["remote-1.txt", "remote-2.txt"] {
+            fs::write(seed_directory.join(name), name).unwrap();
+            git_command(&seed_directory, ["add", name]);
+            git_command(&seed_directory, ["commit", "-m", name]);
+        }
+        git_command(&seed_directory, ["push", "origin", "main"]);
+        git_command(&clone_directory, ["fetch", "--all"]);
+        fs::write(clone_directory.join("local.txt"), "local").unwrap();
+        git_command(&clone_directory, ["add", "local.txt"]);
+        git_command(&clone_directory, ["commit", "-m", "local"]);
+        git_command(&clone_directory, ["switch", "feature"]);
+        fs::write(clone_directory.join("feature-local.txt"), "local").unwrap();
+        git_command(&clone_directory, ["add", "feature-local.txt"]);
+        git_command(&clone_directory, ["commit", "-m", "feature local"]);
+        let repo = open_repository(&clone_directory, cx);
+
+        let branches = repo.branches().await.unwrap().branches;
+
+        let tracking = |name: &str| {
+            branches
+                .iter()
+                .find(|branch| branch.name() == name)
+                .and_then(|branch| branch.upstream.as_ref())
+                .and_then(|upstream| upstream.tracking.status())
+        };
+        assert_eq!(
+            tracking("main"),
+            Some(UpstreamTrackingStatus {
+                ahead: 1,
+                behind: 2
+            })
+        );
+        assert_eq!(
+            tracking("feature"),
+            Some(UpstreamTrackingStatus {
+                ahead: 1,
+                behind: 0
+            })
+        );
+        assert_eq!(
+            tracking("origin/main"),
+            None,
+            "remote branches have no upstream"
         );
     }
 }

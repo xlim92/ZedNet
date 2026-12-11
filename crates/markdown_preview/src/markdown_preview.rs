@@ -1,11 +1,13 @@
 use gpui::{App, actions};
 use workspace::Workspace;
 
+pub mod markdown_editor_view;
 pub mod markdown_preview_settings;
 pub mod markdown_preview_view;
 
 pub use zed_actions::preview::markdown::{OpenPreview, OpenPreviewToTheSide};
 
+use crate::markdown_editor_view::MarkdownEditorView;
 use crate::markdown_preview_view::MarkdownPreviewView;
 
 actions!(
@@ -32,12 +34,19 @@ actions!(
         /// Opens a following markdown preview that syncs with the editor.
         OpenFollowingPreview,
         /// Closes the markdown preview and returns focus to the source editor.
-        CloseAndReturnToEditor
+        CloseAndReturnToEditor,
+        /// Shows only the editor in a Markdown tab that has a preview.
+        ShowEditorOnly,
+        /// Shows the editor and the preview side by side in a Markdown tab.
+        ShowEditorAndPreview,
+        /// Shows only the preview in a Markdown tab that has an editor.
+        ShowPreviewOnly,
     ]
 );
 
 pub fn init(cx: &mut App) {
     workspace::register_serializable_item::<MarkdownPreviewView>(cx);
+    workspace::register_serializable_item::<MarkdownEditorView>(cx);
 
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         let Some(window) = window else {

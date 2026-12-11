@@ -1,3 +1,6 @@
+> [!NOTE]
+> **ZedNet** is a modified version of [Zed](https://github.com/zed-industries/zed) by Zed Industries, adapted for .NET development: Rider-like docks, Solution Explorer, unit tests, NuGet, run configurations, Build/Rebuild/Clean and a Rider-style Git workflow. It has been modified since December 9, 2026; the git history of this repository records every change. ZedNet is not affiliated with or endorsed by Zed Industries. Like Zed, it is licensed under GPL-3.0-or-later, with Apache-2.0 components where marked.
+
 # Zed
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)

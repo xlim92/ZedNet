@@ -43,8 +43,8 @@ use git::repository::{
 use git::stash::GitStash;
 use git::status::{DiffStat, StageStatus};
 use git::{
-    Amend, Commit, RestoreFile, Signoff, SkipHooks, ToggleStaged, repository::RepoPath,
-    status::FileStatus,
+    Amend, Commit, CommitAndPush, RestoreFile, Signoff, SkipHooks, ToggleStaged,
+    repository::RepoPath, status::FileStatus,
 };
 use git::{
     ExpandCommitEditor, GitHostingProviderRegistry, GitRemote, RestoreTrackedFiles, StageAll,
@@ -552,6 +552,38 @@ pub(crate) enum RemoteOperationKind {
     Fetch,
     Pull,
     Push,
+}
+
+/// Asks for credentials in a modal of `workspace` while a remote git command runs.
+pub(crate) fn askpass_delegate(
+    workspace: WeakEntity<Workspace>,
+    operation: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AskPassDelegate {
+    let operation = operation.into();
+    let window = window.window_handle();
+    AskPassDelegate::new_with_cancellation(
+        &mut cx.to_async(),
+        move |prompt, tx, cancellation, cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.toggle_modal(window, cx, |window, cx| {
+                            AskPassModal::new(
+                                operation.clone(),
+                                prompt.into(),
+                                tx,
+                                cancellation,
+                                window,
+                                cx,
+                            )
+                        });
+                    })
+                })
+                .ok();
+        },
+    )
 }
 
 pub fn register(workspace: &mut Workspace) {
@@ -1488,7 +1520,7 @@ impl GitPanel {
     // registration goes through `new_with_serialized_panel` directly. Gate it to
     // the same cfg as `new_test` so the non-test lib build doesn't see it as dead.
     #[cfg(any(test, feature = "test-support"))]
-    fn new(
+    pub(crate) fn new(
         workspace: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Workspace>,
@@ -4410,6 +4442,22 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_changes_then(options, false, window, cx);
+    }
+
+    /// Commits, then pushes the current branch once the commit succeeds.
+    pub(crate) fn commit_and_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = self.commit_options();
+        self.commit_changes_then(options, true, window, cx);
+    }
+
+    fn commit_changes_then(
+        &mut self,
+        options: CommitOptions,
+        push_after_commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(active_repository) = self.active_repository.clone() else {
             return;
         };
@@ -4489,6 +4537,9 @@ impl GitPanel {
                                 .update(cx, |editor, cx| editor.clear(window, cx));
                             this.original_commit_message = None;
                             this.serialize(cx);
+                        }
+                        if push_after_commit {
+                            this.push(false, false, window, cx);
                         }
                     }
                     Err(e) => this.show_error_toast("commit", e, cx),
@@ -5255,7 +5306,7 @@ impl GitPanel {
         }
 
         telemetry::event!("Git Pulled");
-        let remote = self.get_remote(false, false, window, cx);
+        let remote = self.get_remote(None, false, false, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let _clear_pending_remote_operation = cx.on_drop(&this, |this, cx| {
                 this.clear_remote_operation(cx);
@@ -5311,13 +5362,29 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(branch) = self
+            .active_repository
+            .as_ref()
+            .and_then(|repo| repo.read(cx).branch.clone())
+        else {
+            return;
+        };
+        self.push_branch(branch, force_push, select_remote, window, cx);
+    }
+
+    /// Pushes `branch`, which does not have to be checked out.
+    pub(crate) fn push_branch(
+        &mut self,
+        branch: Branch,
+        force_push: bool,
+        select_remote: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_push_and_pull(cx) {
             return;
         }
         let Some(repo) = self.active_repository.clone() else {
-            return;
-        };
-        let Some(branch) = repo.read(cx).branch.clone() else {
             return;
         };
         if !self.start_remote_operation(RemoteOperationKind::Push, cx) {
@@ -5338,7 +5405,13 @@ impl GitPanel {
                 _ => None,
             }
         };
-        let remote = self.get_remote(select_remote, true, window, cx);
+        let remote = self.get_remote(
+            Some(branch.name().to_string()),
+            select_remote,
+            true,
+            window,
+            cx,
+        );
 
         cx.spawn_in(window, async move |this, cx| {
             let _clear_pending_remote_operation = cx.on_drop(&this, |this, cx| {
@@ -5402,6 +5475,254 @@ impl GitPanel {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Fast-forwards a local branch that is not checked out from its tracked remote branch.
+    pub(crate) fn update_branch(
+        &mut self,
+        branch: Branch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_push_and_pull(cx) {
+            return;
+        }
+        let Some(repo) = self.active_repository.clone() else {
+            return;
+        };
+        let tracked = branch.upstream.as_ref().and_then(|upstream| {
+            Some((
+                upstream.remote_name()?.to_string(),
+                upstream.branch_name()?.to_string(),
+            ))
+        });
+        let Some((remote_name, remote_branch)) = tracked else {
+            self.show_error_toast(
+                "update",
+                anyhow::anyhow!("Branch {} does not track a remote branch", branch.name()),
+                cx,
+            );
+            return;
+        };
+        if !self.start_remote_operation(RemoteOperationKind::Fetch, cx) {
+            return;
+        }
+
+        let askpass = self.askpass_delegate(format!("git fetch {remote_name}"), window, cx);
+        let update = repo.update(cx, |repo, _| {
+            repo.update_branch(
+                remote_name.clone(),
+                remote_branch,
+                branch.name().to_string(),
+                askpass,
+            )
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let _clear_pending_remote_operation = cx.on_drop(&this, |this, cx| {
+                this.clear_remote_operation(cx);
+            });
+            let output = update.await?;
+            let action = RemoteAction::Fetch(Some(Remote {
+                name: remote_name.into(),
+            }));
+            this.update(cx, |this, cx| match output {
+                Ok(output) => this.show_remote_output(action, output, cx),
+                Err(error) => this.show_error_toast(action.name(), error, cx),
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Fetches all remotes, then updates the current branch from its upstream with
+    /// `git pull --rebase|--no-rebase --autostash`. The chosen strategy is remembered.
+    pub(crate) fn update_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_push_and_pull(cx) {
+            return;
+        }
+        let Some(repo) = self.active_repository.clone() else {
+            return;
+        };
+        let upstream = repo.read(cx).branch.as_ref().and_then(|branch| {
+            let upstream = branch.upstream.as_ref()?;
+            Some((
+                upstream.remote_name()?.to_string(),
+                upstream.ref_name.clone(),
+            ))
+        });
+        let Some((remote_name, upstream_ref)) = upstream else {
+            self.show_error_toast(
+                "update project",
+                anyhow::anyhow!(
+                    "The current branch does not track a remote branch. Choose one in the branch popup under Tracked Branch."
+                ),
+                cx,
+            );
+            return;
+        };
+        if !self.start_remote_operation(RemoteOperationKind::Pull, cx) {
+            return;
+        }
+
+        let rebase_first = crate::branch_popup::remembered_update_uses_rebase(cx);
+        let strategies = if rebase_first {
+            ["Rebase", "Merge"]
+        } else {
+            ["Merge", "Rebase"]
+        };
+        let upstream_name = upstream_ref
+            .strip_prefix("refs/remotes/")
+            .unwrap_or(&upstream_ref)
+            .to_string();
+        let detail = format!(
+            "Fetch all remotes, then update the current branch from {upstream_name}. Uncommitted changes are stashed and restored."
+        );
+        let answer = window.prompt(
+            PromptLevel::Info,
+            "Update Project",
+            Some(&detail),
+            &[strategies[0], strategies[1], "Cancel"],
+            cx,
+        );
+
+        cx.spawn_in(window, async move |this, cx| {
+            let _clear_pending_remote_operation = cx.on_drop(&this, |this, cx| {
+                this.clear_remote_operation(cx);
+            });
+            let rebase = match answer.await {
+                Ok(choice @ (0 | 1)) => strategies[choice] == "Rebase",
+                _ => return anyhow::Ok(()),
+            };
+            cx.update(|_, cx| crate::branch_popup::remember_update_uses_rebase(rebase, cx))?
+                .await
+                .log_err();
+
+            let askpass = this.update_in(cx, |this, window, cx| {
+                this.askpass_delegate("git fetch --all", window, cx)
+            })?;
+            let fetch = repo.update(cx, |repo, cx| {
+                repo.fetch(FetchOptions::All, Some(askpass), cx)
+            });
+            if let Err(error) = fetch.await? {
+                this.update(cx, |this, cx| this.show_error_toast("fetch", error, cx))?;
+                return anyhow::Ok(());
+            }
+
+            let askpass = this.update_in(cx, |this, window, cx| {
+                this.askpass_delegate(format!("git pull {remote_name}"), window, cx)
+            })?;
+            let update = repo.update(cx, |repo, _| repo.update_project(rebase, askpass));
+            let output = update.await?;
+            let action = RemoteAction::Pull(Remote {
+                name: remote_name.into(),
+            });
+            this.update(cx, |this, cx| match output {
+                Ok(output) => this.show_remote_output(action, output, cx),
+                Err(error) => this.show_error_toast(action.name(), error, cx),
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Aborts (`continue_operation` false) or continues the pending merge, rebase,
+    /// cherry-pick or revert.
+    pub(crate) fn finish_pending_operation(
+        &mut self,
+        continue_operation: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.active_repository.clone() else {
+            return;
+        };
+        let Some(operation) = repo.read(cx).merge.pending_operation else {
+            return;
+        };
+        let task = repo.update(cx, |repo, _| {
+            if continue_operation {
+                repo.continue_operation(operation)
+            } else {
+                repo.abort_operation(operation)
+            }
+        });
+        let command = format!(
+            "{} {}",
+            operation.subcommand(),
+            if continue_operation {
+                "--continue"
+            } else {
+                "--abort"
+            }
+        );
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await? {
+                this.update(cx, |this, cx| this.show_error_toast(command, error, cx))?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn render_pending_operation_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let operation = self
+            .active_repository
+            .as_ref()?
+            .read(cx)
+            .merge
+            .pending_operation?;
+        let has_conflicts = self.has_unstaged_conflicts();
+        let message = if has_conflicts {
+            format!(
+                "{} stopped on conflicts. Resolve and stage them, then continue.",
+                operation.label()
+            )
+        } else {
+            format!("{} in progress.", operation.label())
+        };
+        Some(
+            h_flex()
+                .py_1p5()
+                .px_2()
+                .gap_1p5()
+                .justify_between()
+                .border_t_1()
+                .border_color(cx.theme().colors().border.opacity(0.8))
+                .child(
+                    div()
+                        .flex_grow_1()
+                        .overflow_hidden()
+                        .child(Label::new(message).size(LabelSize::Small).truncate()),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("abort-pending-operation", "Abort")
+                                .label_size(LabelSize::Small)
+                                .layer(ElevationIndex::ModalSurface)
+                                .tooltip(Tooltip::for_action_title(
+                                    format!("git {} --abort", operation.subcommand()),
+                                    &git::AbortOperation,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.finish_pending_operation(false, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("continue-pending-operation", "Continue")
+                                .label_size(LabelSize::Small)
+                                .layer(ElevationIndex::ModalSurface)
+                                .disabled(has_conflicts)
+                                .tooltip(Tooltip::for_action_title(
+                                    format!("git {} --continue", operation.subcommand()),
+                                    &git::ContinueOperation,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.finish_pending_operation(true, cx)
+                                })),
+                        ),
+                ),
+        )
     }
 
     /// Updates git's configuration, adding the directory of the current
@@ -5508,30 +5829,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AskPassDelegate {
-        let workspace = self.workspace.clone();
-        let operation = operation.into();
-        let window = window.window_handle();
-        AskPassDelegate::new_with_cancellation(
-            &mut cx.to_async(),
-            move |prompt, tx, cancellation, cx| {
-                window
-                    .update(cx, |_, window, cx| {
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.toggle_modal(window, cx, |window, cx| {
-                                AskPassModal::new(
-                                    operation.clone(),
-                                    prompt.into(),
-                                    tx,
-                                    cancellation,
-                                    window,
-                                    cx,
-                                )
-                            });
-                        })
-                    })
-                    .ok();
-            },
-        )
+        askpass_delegate(self.workspace.clone(), operation, window, cx)
     }
 
     fn can_push_and_pull(&self, cx: &App) -> bool {
@@ -5557,8 +5855,10 @@ impl GitPanel {
         cx.notify();
     }
 
+    /// Picks the remote of `branch` (the current branch when `None`).
     fn get_remote(
         &mut self,
+        branch: Option<String>,
         always_select: bool,
         is_push: bool,
         window: &mut Window,
@@ -5574,6 +5874,8 @@ impl GitPanel {
                 .update(&mut cx, |repo, _| {
                     let current_branch = if always_select {
                         None
+                    } else if let Some(branch) = branch {
+                        Some(branch)
                     } else {
                         let current_branch = repo.branch.as_ref().context("No active branch")?;
                         Some(current_branch.name().to_string())
@@ -7167,6 +7469,17 @@ impl GitPanel {
                                         Label::new("git commit --no-verify").into_any_element()
                                     }),
                             )
+                            .separator()
+                            .entry("Commit and Push", Some(Box::new(CommitAndPush)), {
+                                let git_panel = git_panel.clone();
+                                move |window, cx| {
+                                    git_panel
+                                        .update(cx, |git_panel, cx| {
+                                            git_panel.commit_and_push(window, cx);
+                                        })
+                                        .ok();
+                                }
+                            })
                     }))
                 }
             })
@@ -10331,6 +10644,7 @@ impl Render for GitPanel {
                                         .track_focus(&self.list_focus_handle),
                                 )
                             })
+                            .children(self.render_pending_operation_banner(cx))
                             .children(self.render_footer(window, cx))
                             .when(self.amend_pending, |this| {
                                 this.child(self.render_pending_amend(cx))
@@ -10420,8 +10734,8 @@ impl Panel for GitPanel {
         GitPanelSettings::get_global(cx).dock
     }
 
-    fn position_is_valid(&self, position: DockPosition) -> bool {
-        matches!(position, DockPosition::Left | DockPosition::Right)
+    fn position_is_valid(&self, _: DockPosition) -> bool {
+        true
     }
 
     fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {

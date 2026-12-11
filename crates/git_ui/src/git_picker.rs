@@ -517,7 +517,18 @@ pub fn popover(
 
 pub fn register(workspace: &mut Workspace) {
     workspace.register_action(|workspace, _: &zed_actions::git::Branch, window, cx| {
-        open_with_tab(workspace, GitPickerTab::Branches, window, cx);
+        // The same popup the title bar's branch button opens.
+        let workspace_handle = workspace.weak_handle();
+        let repository = workspace.project().read(cx).active_repository(cx);
+        workspace.toggle_modal(window, cx, |window, cx| {
+            crate::branch_popup::BranchPopup::new(
+                workspace_handle,
+                repository,
+                rems(34.),
+                window,
+                cx,
+            )
+        });
     });
     workspace.register_action(|workspace, _: &zed_actions::git::Switch, window, cx| {
         open_with_tab(workspace, GitPickerTab::Branches, window, cx);

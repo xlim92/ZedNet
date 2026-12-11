@@ -705,6 +705,20 @@ impl<D: PickerDelegate> Picker<D> {
         self
     }
 
+    /// Changes the width and the max height of a picker whose host lets the user resize it,
+    /// e.g. a popover with its own resize handle; the picker's own resizing only suits
+    /// centered modals.
+    pub fn set_size(
+        &mut self,
+        width: impl Into<RelativeWidth>,
+        max_height: impl Into<RelativeHeight>,
+        cx: &mut Context<Self>,
+    ) {
+        self.shape.set_initial_width(width);
+        self.shape.set_initial_height(max_height);
+        cx.notify();
+    }
+
     /// Whether the live shape still reflects the hidden-layout default, i.e. it
     /// was not restored from a persisted size and currently opens with no
     /// preview. Only then may `initial_width`/`max_height` push their

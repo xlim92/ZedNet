@@ -779,6 +779,14 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
         let git_panel = GitPanel::load(workspace_handle.clone(), cx.clone());
         let channels_panel =
             collab_ui::collab_panel::CollabPanel::load(workspace_handle.clone(), cx.clone());
+        let solution_explorer = dotnet::solution_explorer::SolutionExplorer::load(
+            workspace_handle.clone(),
+            cx.clone(),
+        );
+        let nuget_panel =
+            dotnet::nuget_panel::NuGetPanel::load(workspace_handle.clone(), cx.clone());
+        let test_explorer =
+            dotnet::test_explorer::TestExplorer::load(workspace_handle.clone(), cx.clone());
         let debug_panel = DebugPanel::load(workspace_handle.clone(), cx);
 
         async fn add_panel_when_ready(
@@ -803,6 +811,9 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(channels_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
+            add_panel_when_ready(solution_explorer, workspace_handle.clone(), cx.clone()),
+            add_panel_when_ready(nuget_panel, workspace_handle.clone(), cx.clone()),
+            add_panel_when_ready(test_explorer, workspace_handle.clone(), cx.clone()),
             initialize_agent_panel(workspace_handle.clone(), cx.clone()).map(|r| r.log_err()),
         );
 
@@ -1736,7 +1747,7 @@ fn open_about_window(cx: &mut App) {
     let open_window = cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some("About Zed".into()),
+                title: Some("About ZedNet".into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(12.), px(12.))),
             }),
@@ -6027,6 +6038,44 @@ mod tests {
         }
     }
 
+    /// Rider's keys for the .NET panels and run configurations must win over the default
+    /// bindings of the same keys, e.g. `cmd-f2` (`editor::SelectAllMatches`) in an editor.
+    #[gpui::test]
+    fn test_jetbrains_dotnet_bindings(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        let editor = "Workspace > Pane > Editor mode=full";
+        for (keystroke, context_stack, action) in [
+            ("ctrl-r", editor, "run_configuration::Run"),
+            ("cmd-f2", editor, "run_configuration::Stop"),
+            ("cmd-8", editor, "test_explorer::ToggleFocus"),
+            ("cmd-shift-7", editor, "nuget::ToggleFocus"),
+            (
+                "cmd-8",
+                "Workspace > Dock > TestExplorer",
+                "workspace::CloseActiveDock",
+            ),
+            (
+                "cmd-shift-7",
+                "Workspace > Dock > NuGetPanel",
+                "workspace::CloseActiveDock",
+            ),
+        ] {
+            let bindings = base_keymap_bindings_for(
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                keystroke,
+                context_stack,
+                cx,
+            );
+            assert_eq!(
+                bindings.first().map(String::as_str),
+                Some(action),
+                "{keystroke} in {context_stack}"
+            );
+        }
+    }
+
     #[gpui::test]
     async fn test_base_keymap(cx: &mut gpui::TestAppContext) {
         let executor = cx.executor();
@@ -6346,6 +6395,7 @@ mod tests {
                 "debugger",
                 "dev",
                 "diagnostics",
+                "dotnet",
                 "edit_prediction",
                 "editor",
                 "encoding_selector",
@@ -6373,6 +6423,7 @@ mod tests {
                 "multi_workspace",
                 "new_process_modal",
                 "notebook",
+                "nuget",
                 "onboarding",
                 "outline",
                 "outline_panel",
@@ -6386,11 +6437,14 @@ mod tests {
                 "recent_projects",
                 "remote_debug",
                 "repl",
+                "run_configuration",
                 "search",
+                "search_everywhere",
                 "settings_editor",
                 "settings_profile_selector",
                 "skill_creator",
                 "snippets",
+                "solution_explorer",
                 "stash_picker",
                 "svg",
                 "syntax_tree_view",
@@ -6399,6 +6453,7 @@ mod tests {
                 "task",
                 "terminal",
                 "terminal_panel",
+                "test_explorer",
                 "text_finder",
                 "theme",
                 "theme_selector",
