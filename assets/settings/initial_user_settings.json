@@ -64,7 +64,7 @@
   "git_panel": {
     "dock": "right",
     "starts_open": false,
-    "tree_view": true
+    "tree_view": false
   },
   // Слева: скрываемая область, аналог левых окон Rider
   "outline_panel": {

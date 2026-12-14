@@ -10159,9 +10159,11 @@ impl GitPanel {
             });
 
         let id_for_diff_stat = id.clone();
+        let full_path: SharedString = entry.repo_path.display(path_style).to_string().into();
 
         h_flex()
             .id(id)
+            .when(!tree_view, |this| this.tooltip(Tooltip::text(full_path)))
             .h(self.list_item_height())
             .w_full()
             .pl_2p5()
@@ -10456,17 +10458,42 @@ impl GitPanel {
                 ),
             )
             .when_some(directory, |this, dir| {
-                let path_name = if file_name_first {
-                    dir
-                } else {
-                    format!("{dir}{}", path_style.primary_separator())
-                };
-
-                this.child(
-                    self.entry_label(path_name, path_color)
-                        .truncate_start()
-                        .when(strikethrough, Label::strikethrough),
-                )
+                let separator = path_style.primary_separator();
+                if !file_name_first {
+                    return this.child(
+                        self.entry_label(format!("{dir}{separator}"), path_color)
+                            .truncate_start()
+                            .when(strikethrough, Label::strikethrough),
+                    );
+                }
+                // A smaller folder after the name: its first segment stays and the rest is
+                // cut from the start when it doesn't fit, e.g. `agent/…Agent.WebApi`.
+                match dir.split_once(separator) {
+                    Some((first, rest)) => this.child(
+                        h_flex()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                div().flex_none().child(
+                                    self.entry_label(format!("{first}{separator}"), path_color)
+                                        .size(LabelSize::Small)
+                                        .when(strikethrough, Label::strikethrough),
+                                ),
+                            )
+                            .child(
+                                self.entry_label(rest.to_string(), path_color)
+                                    .size(LabelSize::Small)
+                                    .truncate_start()
+                                    .when(strikethrough, Label::strikethrough),
+                            ),
+                    ),
+                    None => this.child(
+                        self.entry_label(dir, path_color)
+                            .size(LabelSize::Small)
+                            .truncate_start()
+                            .when(strikethrough, Label::strikethrough),
+                    ),
+                }
             })
     }
 

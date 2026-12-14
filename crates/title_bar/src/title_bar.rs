@@ -37,7 +37,9 @@ use gpui::{
 };
 use onboarding_banner::OnboardingBanner;
 use project::{
-    Project, git_store::GitStoreEvent, project_settings::ProjectSettings,
+    Project,
+    git_store::{GitStoreEvent, RepositoryEvent},
+    project_settings::ProjectSettings,
     trusted_worktrees::TrustedWorktrees,
 };
 use remote::RemoteConnectionOptions;
@@ -526,15 +528,11 @@ impl TitleBar {
         );
 
         subscriptions.push(cx.observe(&active_call, |this, _, cx| this.active_call_changed(cx)));
-        subscriptions.push(
-            cx.subscribe(&git_store, move |_, _, event, cx| match event {
-                GitStoreEvent::ActiveRepositoryChanged(_)
-                | GitStoreEvent::RepositoryUpdated(_, _, true) => {
-                    cx.notify();
-                }
-                _ => {}
-            }),
-        );
+        subscriptions.push(cx.subscribe(&git_store, move |_, _, event, cx| {
+            if git_event_changes_title_bar(event) {
+                cx.notify();
+            }
+        }));
         subscriptions.push(cx.observe(&user_store, |_a, _, cx| cx.notify()));
         if let Some(workspace_entity) = workspace.weak_handle().upgrade() {
             subscriptions.push(cx.subscribe(
@@ -1547,6 +1545,22 @@ fn build_button(
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
 
+/// Whether `event` changes what the title bar shows. The branch shown can belong to a
+/// repository other than the active one, e.g. the project's own repository while one of
+/// its submodules is active.
+fn git_event_changes_title_bar(event: &GitStoreEvent) -> bool {
+    matches!(
+        event,
+        GitStoreEvent::ActiveRepositoryChanged(_)
+            | GitStoreEvent::RepositoryUpdated(_, _, true)
+            | GitStoreEvent::RepositoryUpdated(
+                _,
+                RepositoryEvent::HeadChanged | RepositoryEvent::BranchListChanged,
+                false,
+            )
+    )
+}
+
 /// The arrows shown next to the current branch, as in the branch popup: commits waiting in
 /// its upstream (`↙`) and commits not pushed yet (`↗`).
 fn branch_tracking_labels(ahead: u32, behind: u32) -> Vec<(SharedString, Color)> {
@@ -1570,6 +1584,24 @@ mod tests {
     };
     use platform_title_bar::SidebarWindowControls;
     use settings::{SidebarSide, TitleBarVisibility};
+
+    #[test]
+    fn test_title_bar_follows_the_branch_of_inactive_repositories() {
+        use project::git_store::RepositoryId;
+
+        let updated = |event, is_active| {
+            git_event_changes_title_bar(&GitStoreEvent::RepositoryUpdated(
+                RepositoryId(1),
+                event,
+                is_active,
+            ))
+        };
+        // E.g. a commit in the project's own repository while a submodule is active.
+        assert!(updated(RepositoryEvent::HeadChanged, false));
+        assert!(updated(RepositoryEvent::BranchListChanged, false));
+        assert!(updated(RepositoryEvent::StatusesChanged, true));
+        assert!(!updated(RepositoryEvent::StatusesChanged, false));
+    }
 
     #[test]
     fn test_branch_tracking_labels() {
